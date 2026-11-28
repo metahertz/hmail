@@ -47,7 +47,34 @@ The HOLDUNTIL and `undoStatus` bugs reported against 0.16 do not reproduce.
 
 Not yet driven through Bulwark's own scheduled-send and undo-send UI.
 
-## 4. What a Bulwark plugin can reach — read from source, no plugin built yet
+## 4. What a Bulwark plugin can reach — verified with the snooze plugin
+
+Update, 2026-11-28: `webmail/plugins/hmail-snooze` runs in the unmodified
+Bulwark 1.22.0 image. Driven in a browser against a native Stalwart: the
+actions appear in the reader's More menu, a preset and a typed time both move
+the message to Snoozed with the keyword set, Unsnooze appears only on snoozed
+mail, and the worker returned the message to the Inbox unread. Not driven: the
+row hover/right-click actions and the bulk-selection actions.
+
+How it is installed without the admin dashboard or a fork:
+
+- `PLUGIN_DEV_DIR` points at a directory of plugin folders (`manifest.json`
+  plus the entrypoint). Upstream calls this dev mode; it serves the files as
+  they are and needs no upload, signature or approval.
+- `ADMIN_CONFIG_DIR` points at `webmail/admin`, mounted read-only with
+  `ADMIN_CONFIG_READONLY=true`. Its `policy.json` sets
+  `features.pluginsEnabled` and lists the plugin in `forceEnabledPlugins`, so
+  it is on for every user. Plugins are off by default in Bulwark.
+- Plugins run sandboxed. A plugin exports `activate(api)` and
+  `hooks.onAction`; buttons are declared with `api.ui.setActions(surface, …)`
+  on `reader-actions`, `message-row-actions` and `message-bulk-actions`, and
+  can be shown only for mail with or without a keyword (`hasKeyword`,
+  `notKeyword`, trailing `*` allowed).
+- There is no plugin API to create a folder, so the worker creates `Snoozed`.
+- The worker finds mailboxes with JMAP `Principal/get`, which any account may
+  call while `Sharing.allowDirectoryQueries` is on. It needs no admin rights.
+
+Original notes, from reading the source:
 
 The permission list in `lib/plugin-types.ts` covers what snooze, inbox tabs and
 AI need: `ui:toolbar`, `ui:context-menu`, `ui:keyboard`,

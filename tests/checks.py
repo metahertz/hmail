@@ -114,3 +114,63 @@ def wait_delivered(imap_connect, seconds: float = 10) -> bool:
             pass  # listener still starting
         time.sleep(0.5)
     return False
+
+
+class Snoozer:
+    """Does to bob's test message what the webmail's snooze plugin does."""
+
+    def __init__(self, cfg):
+        self.user = Stalwart(cfg["HMAIL_MGMT_URL"], "bob@example.org", PASSWORD)
+        self.account = self.user.session()["primaryAccounts"][MAIL]
+
+    def _call(self, method: str, args: dict) -> dict:
+        return self.user.call1(method, {"accountId": self.account, **args}, [CORE, MAIL])
+
+    def boxes(self) -> dict:
+        """Folder ids by role, or by name for folders without one."""
+        return {b["role"] or b["name"]: b["id"]
+                for b in self._call("Mailbox/get", {"properties": ["name", "role"]})["list"]}
+
+    def message(self) -> dict:
+        ids = self._call("Email/query", {"filter": {"subject": "integration hello"}})["ids"]
+        return self._call("Email/get", {"ids": ids, "properties": ["mailboxIds", "keywords"]})["list"][0]
+
+    def snooze(self, until: int) -> None:
+        patch = {"mailboxIds": {self.boxes()["Snoozed"]: True},
+                 "keywords/$seen": True, f"keywords/hmail-snooze-{until}": True}
+        done = self._call("Email/set", {"update": {self.message()["id"]: patch}})
+        assert not done.get("notUpdated"), done
+
+    def state(self) -> str:
+        """Where the message is and how it is flagged, as one comparable string."""
+        m, boxes = self.message(), self.boxes()
+        where = next(name for name, box in boxes.items() if box in m["mailboxIds"])
+        flags = sorted(k for k in m["keywords"] if k == "$seen" or k.startswith("hmail-snooze-"))
+        return " ".join([where, *flags])
+
+
+def snooze_checks(report: Report, cfg) -> None:
+    """Run after mail_checks: uses the message delivered to bob."""
+    from worker import snooze
+
+    def worker_pass(now: int) -> int:
+        return snooze.run_once(cfg["HMAIL_MGMT_URL"], cfg["HMAIL_WORKER_USER"], cfg["HMAIL_WORKER_PASSWORD"],
+                               now=now, log=lambda m: print("   ", m))
+
+    check = report.check
+    now = int(time.time())
+    worker_pass(now)
+    bob = Snoozer(cfg)
+    check("worker creates the Snoozed folder", "Snoozed" in bob.boxes(), str(sorted(bob.boxes())))
+    if "Snoozed" not in bob.boxes():
+        return
+
+    until = now + 3600
+    bob.snooze(until)
+    woken = worker_pass(now)
+    check("a snoozed message stays put until its time", woken == 0 and bob.state() == f"Snoozed $seen hmail-snooze-{until}",
+          f"woken={woken} state={bob.state()!r}")
+    woken = worker_pass(until + 1)
+    check("a due message returns to the Inbox, unread, without the snooze keyword",
+          woken == 1 and bob.state() == "inbox", f"woken={woken} state={bob.state()!r}")
+    check("a second pass finds nothing left to wake", worker_pass(until + 2) == 0)

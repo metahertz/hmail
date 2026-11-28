@@ -65,6 +65,7 @@ def main() -> int:
             report.check("setup recovery admin is gone after init", True)
         checks.mail_checks(report, cfg, runtime,
                            lambda: imaplib.IMAP4("127.0.0.1", NativeRuntime.IMAP_PORT))
+        checks.snooze_checks(report, cfg)
     finally:
         runtime.down()
         shutil.rmtree(work, ignore_errors=True)

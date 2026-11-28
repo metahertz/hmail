@@ -113,5 +113,15 @@ class ConfigTests(unittest.TestCase):
         self.assertRegex(new_secret(), r"^[A-Za-z0-9]+$")
 
 
+class SnoozeTests(unittest.TestCase):
+    def test_wake_time_reads_only_snooze_keywords(self):
+        from worker.snooze import wake_time
+        self.assertIsNone(wake_time({"$seen": True, "hmail-it-label": True}))
+        self.assertIsNone(wake_time({"hmail-snooze-soon": True, "xhmail-snooze-5": True}))
+        self.assertEqual(wake_time({"$seen": True, "hmail-snooze-1796000000": True}), 1796000000)
+        # Two keywords should not happen; the earlier one wins so mail is never late.
+        self.assertEqual(wake_time({"hmail-snooze-200": True, "hmail-snooze-100": True}), 100)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,22 @@ def container_checks(check) -> None:
     check("no recovery administrator is left in the running container", cid != "" and not left, str(left or "no container"))
 
 
+def worker_container_checks(check, cfg) -> None:
+    """The checks above ran the worker's code in this process; this is the container doing it."""
+    from tests import checks
+    bob = checks.Snoozer(cfg)
+    bob.snooze(int(time.time()) - 1)
+    deadline = time.monotonic() + 90
+    while bob.state() != "inbox" and time.monotonic() < deadline:
+        time.sleep(2)
+    check("the worker container wakes a due message", bob.state() == "inbox", f"state={bob.state()!r}")
+
+    seen = run(*COMPOSE, "exec", "-T", "webmail", "sh", "-c",
+               "cat /hmail/plugins/hmail-snooze/manifest.json /hmail/admin/policy.json")
+    check("the webmail container sees the snooze plugin and its policy",
+          seen.returncode == 0 and '"hmail-snooze"' in seen.stdout and "pluginsEnabled" in seen.stdout, seen.stdout[-300:])
+
+
 def main() -> int:
     keep = "--keep" in sys.argv[1:]
     if (ROOT / ".env").exists():
@@ -150,6 +166,8 @@ def main() -> int:
             cfg = Config.load(ROOT / ".env")
             imap = lambda: imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=INSECURE)
             checks.mail_checks(report, cfg, DockerRuntime(cfg), imap)
+            checks.snooze_checks(report, cfg)
+            worker_container_checks(check, cfg)
             mail_port_checks(check, checks.PASSWORD)
             container_checks(check)
             edge_checks(check, checks.PASSWORD)

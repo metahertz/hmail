@@ -1,0 +1,6 @@
+{
+  "features": {
+    "pluginsEnabled": true
+  },
+  "forceEnabledPlugins": ["hmail-snooze"]
+}

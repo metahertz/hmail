@@ -1,0 +1,11 @@
+{
+  "id": "hmail-snooze",
+  "name": "Snooze",
+  "version": "0.1.0",
+  "author": "h-mail",
+  "description": "Hide a message until later. It moves to the Snoozed folder and the h-mail worker returns it to the Inbox, unread, at the chosen time.",
+  "type": "ui-extension",
+  "permissions": ["email:read", "email:write", "ui:toolbar", "ui:message-list"],
+  "entrypoint": "index.js",
+  "minAppVersion": "1.21.0"
+}

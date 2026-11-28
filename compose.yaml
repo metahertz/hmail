@@ -44,8 +44,32 @@ services:
       NO_THIRD_PARTY_TRAFFIC: "1"
       BULWARK_TELEMETRY_DISABLED: "1"
       BULWARK_UPDATE_CHECK: "off"
+      # h-mail's own plugins and the policy that switches them on, read from
+      # this checkout. The policy is read-only: change webmail/admin/policy.json,
+      # not the webmail's admin dashboard.
+      PLUGIN_DEV_DIR: /hmail/plugins
+      ADMIN_CONFIG_DIR: /hmail/admin
+      ADMIN_CONFIG_READONLY: "true"
+      ADMIN_STATE_DIR: /app/data/admin-state
     volumes:
       - webmail-data:/app/data
+      - ./webmail/plugins:/hmail/plugins:ro
+      - ./webmail/admin:/hmail/admin:ro
+    depends_on: [stalwart]
+    networks: [hmail]
+
+  # Background jobs: returns snoozed mail to the Inbox when it is due.
+  worker:
+    image: hmail-worker:local
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    restart: unless-stopped
+    environment:
+      HMAIL_STALWART_URL: http://stalwart:8080
+      # This account can open any mailbox; see docs/spikes.md.
+      HMAIL_WORKER_USER: ${HMAIL_WORKER_USER:-}
+      HMAIL_WORKER_PASSWORD: ${HMAIL_WORKER_PASSWORD:-}
     depends_on: [stalwart]
     networks: [hmail]
 

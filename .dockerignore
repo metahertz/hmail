@@ -1,0 +1,5 @@
+# Image builds only need the Python sources; keep secrets and scratch out of the context.
+*
+!cli
+!worker
+**/__pycache__

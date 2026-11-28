@@ -96,7 +96,10 @@ class DockerRuntime(Runtime):
         self._run("stop", "stalwart")
 
     def up(self):
-        self._run("up", "-d", "--force-recreate", env={"HMAIL_RECOVERY_MODE": "", "HMAIL_RECOVERY_ADMIN": ""})
+        # --build: the worker image is built from this checkout, so an updated
+        # checkout takes effect on the next `hmail up`.
+        self._run("up", "-d", "--build", "--force-recreate",
+                  env={"HMAIL_RECOVERY_MODE": "", "HMAIL_RECOVERY_ADMIN": ""})
 
     def down(self):
         self._run("down")

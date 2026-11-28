@@ -8,10 +8,11 @@ assembled from existing open-source parts:
 | Mail server (SMTP, IMAP, JMAP, CalDAV/CardDAV, Sieve, spam filter, DKIM) | [Stalwart](https://github.com/stalwartlabs/stalwart) |
 | Webmail | [Bulwark Webmail](https://github.com/bulwarkmail/webmail) |
 | HTTPS edge | [Caddy](https://caddyserver.com) |
+| Snooze | a webmail plugin (`webmail/plugins/hmail-snooze`) and the `worker/` service |
 | Setup and operations | the `hmail` CLI in this repository |
 
-Status: early. The setup flow, DNS tooling and base stack exist; snooze, local
-AI, Gmail import, backup and upgrade tooling are not built yet. See
+Status: early. The setup flow, DNS tooling, base stack and snooze exist; inbox
+categories, local AI, Gmail import, backup and upgrade tooling are not built yet. See
 [docs/spikes.md](docs/spikes.md) for what has been verified so far.
 
 ## Requirements
@@ -48,11 +49,23 @@ Other commands: `hmail up`, `hmail down`, `hmail user add <name>`,
 the worker account's password, which can open any mailbox. Keep it private and
 back it up.
 
+## Snooze
+
+Open a message and pick a snooze time from its toolbar or More menu (also on a
+message's right-click menu and for a selection). The message moves to the
+`Snoozed` folder and returns to the Inbox, unread, when the time comes;
+"Unsnooze" brings it back early. The time is stored on the message itself as
+the keyword `hmail-snooze-<unix time>`, so nothing is lost if the worker
+restarts, and any IMAP client sees the same `Snoozed` folder. The worker checks
+every 30 seconds and creates the folder in each mailbox the first time it sees
+it, so a new mailbox can snooze about half a minute after it is created.
+
 ## Development without Docker
 
 ```sh
 ./hmail init --runtime native --domain example.org --acme-email "" --user alice
 python3 -m unittest discover -s tests -t .   # unit tests
+node --test tests/test_snooze_plugin.mjs     # plugin unit tests
 python3 tests/integration_native.py          # bootstraps a throwaway server
 ```
 
