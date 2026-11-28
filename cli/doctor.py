@@ -57,7 +57,8 @@ def parse_zone(text: str) -> list[Record]:
 def expected_records(server: Stalwart, domain: str) -> list[Record]:
     for d in server.get("Domain"):
         if d["name"] == domain:
-            return parse_zone(d.get("dnsZoneFile") or "")
+            # Stalwart always lists POP3, which h-mail does not serve.
+            return [r for r in parse_zone(d.get("dnsZoneFile") or "") if not r.name.startswith("_pop3s.")]
     raise KeyError(f"domain {domain} is not configured on the server")
 
 

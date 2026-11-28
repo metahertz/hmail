@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import secrets
 
+from . import spam
 from .config import Config, new_secret
 from .runtime import Runtime
 from .stalwart import Stalwart, StalwartError
@@ -80,7 +81,7 @@ def enable_acme(server: Stalwart, domain_id: str, email: str, directory: str = L
 
 
 def init(cfg: Config, runtime: Runtime, *, first_user: str | None, first_password: str | None,
-         log=print) -> dict:
+         spam_reject: float | None = None, log=print) -> dict:
     """Run the whole first-time setup. Returns the credentials to show the operator."""
     if cfg.initialised:
         raise StalwartError("this deployment is already initialised (HMAIL_ADMIN_PASSWORD is set in .env)")
@@ -115,6 +116,9 @@ def init(cfg: Config, runtime: Runtime, *, first_user: str | None, first_passwor
     runtime.start_stalwart(recovery=True, recovery_admin=recovery)
     setup.wait_ready(120)
     setup.apply(settings_plan(runtime))
+    runtime.adapt_defaults(setup)
+    if spam_reject is not None:
+        spam.configure(setup, reject=spam_reject, reload=False)
     domain_id = setup.get("Domain")[0]["id"]
     create_worker_account(setup, domain_id, cfg["HMAIL_WORKER_PASSWORD"])
     # `setup_login` stops working at step 4; it is returned so tests can prove that.

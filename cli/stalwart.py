@@ -105,6 +105,10 @@ class Stalwart:
         res = self.call1(f"x:{obj}/set", {"destroy": ids})
         _raise_set_errors(obj, res, "notDestroyed")
 
+    def reload_settings(self) -> None:
+        """Make the running server pick up changed settings (most are read at start)."""
+        self.create("Action", {"reload": {"@type": "ReloadSettings"}})
+
     def apply(self, plan: list[dict]) -> list:
         """Apply a plan in stalwart-cli's NDJSON shape.
 

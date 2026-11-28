@@ -165,8 +165,10 @@ def main() -> int:
         if res.returncode == 0:
             cfg = Config.load(ROOT / ".env")
             imap = lambda: imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=INSECURE)
-            checks.mail_checks(report, cfg, DockerRuntime(cfg), imap)
+            runtime = DockerRuntime(cfg)
+            checks.mail_checks(report, cfg, runtime, imap)
             checks.snooze_checks(report, cfg)
+            checks.spam_checks(report, cfg, runtime)
             worker_container_checks(check, cfg)
             mail_port_checks(check, checks.PASSWORD)
             container_checks(check)

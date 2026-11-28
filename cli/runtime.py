@@ -8,8 +8,10 @@ bootstrap flow can be developed and tested on machines without Docker.
 from __future__ import annotations
 
 import io
+import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -61,6 +63,9 @@ class Runtime:
         """Extra plan ops applied after the shared settings plan."""
         return []
 
+    def adapt_defaults(self, server) -> None:
+        """Last setup step, for changes that depend on reading the server's defaults."""
+
 
 def _listener(name: str, protocol: str, port: int, *, tls: bool, implicit: bool = False) -> dict:
     return {"name": name, "protocol": protocol, "bind": {f"[::]:{port}": True},
@@ -69,6 +74,7 @@ def _listener(name: str, protocol: str, port: int, *, tls: bool, implicit: bool 
 
 class DockerRuntime(Runtime):
     name = "docker"
+    SMTP_PORT = 25
 
     def __init__(self, cfg: Config):
         super().__init__(cfg)
@@ -222,6 +228,25 @@ class NativeRuntime(Runtime):
                 "match": {"0": {"if": f"local_port != {self.SMTP_PORT}", "then": "[plain, login, oauthbearer, xoauth2]"}},
                 "else": "false"}}},
         ]
+
+
+    # Stalwart's defaults tell server-to-server mail from client submission by
+    # `local_port == 25`: sender checks (SPF, DKIM, DMARC, reverse DNS), accepting
+    # mail without a login, and the trace headers all hang off it.
+    PORT_25_OBJECTS = ("MtaStageAuth", "MtaStageData", "MtaStageEhlo", "SenderAuth")
+
+    def adapt_defaults(self, server) -> None:
+        """Point those defaults at this runtime's SMTP port, so it filters mail as port 25 does."""
+        port_25 = re.compile(r"local_port (==|!=) 25\b")
+        for obj in self.PORT_25_OBJECTS:
+            patch = {}
+            for field, value in server.get_singleton(obj).items():
+                text = json.dumps(value)
+                moved = port_25.sub(rf"local_port \1 {self.SMTP_PORT}", text)
+                if moved != text:
+                    patch[field] = json.loads(moved)
+            if patch:
+                server.update(obj, "singleton", patch)
 
 
 def get_runtime(cfg: Config) -> Runtime:

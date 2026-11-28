@@ -66,6 +66,7 @@ def main() -> int:
         checks.mail_checks(report, cfg, runtime,
                            lambda: imaplib.IMAP4("127.0.0.1", NativeRuntime.IMAP_PORT))
         checks.snooze_checks(report, cfg)
+        checks.spam_checks(report, cfg, runtime)
     finally:
         runtime.down()
         shutil.rmtree(work, ignore_errors=True)

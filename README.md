@@ -43,11 +43,36 @@ Then:
 ```
 
 Other commands: `hmail up`, `hmail down`, `hmail user add <name>`,
-`hmail user list`.
+`hmail user list`, `hmail spam`.
 
 `.env` holds every generated secret, including the administrator password and
 the worker account's password, which can open any mailbox. Keep it private and
 back it up.
+
+## Spam and sender checks
+
+Stalwart's filter is on from the start. Mail arriving on port 25 is checked for
+SPF, DKIM, DMARC and reverse DNS, looked up in DNS blocklists and scored;
+anything scoring 5 or more is filed in the Spam folder. Outgoing mail is DKIM
+signed, and `hmail dns` lists the SPF, DMARC and MTA-STS records to publish.
+
+By default nothing is refused outright. To have the server reject the worst
+mail during the SMTP conversation instead of storing it:
+
+```sh
+./hmail spam                    # show the current thresholds
+./hmail spam set --reject 15    # refuse mail scoring 15 or more
+./hmail spam set --reject off   # back to accepting everything
+./hmail spam set --junk 6       # change the Spam-folder score
+```
+
+`hmail init --spam-reject 15` sets it at install time. A rejected message is
+never stored, so a wrongly rejected one cannot be rescued from Spam; its sender
+gets a bounce instead. The reject score must be higher than the Spam score.
+
+Blocklists such as Spamhaus refuse queries that reach them through large public
+DNS resolvers. If the server's resolver is one of those, these lists silently
+contribute nothing; run a local resolver on the host for full effect.
 
 ## Snooze
 

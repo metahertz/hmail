@@ -123,5 +123,51 @@ class SnoozeTests(unittest.TestCase):
         self.assertEqual(wake_time({"hmail-snooze-200": True, "hmail-snooze-100": True}), 100)
 
 
+class FakeSpamServer:
+    def __init__(self, junk=5.0, reject=0.0):
+        self.settings = {"enable": True, "scoreSpam": junk, "scoreReject": reject}
+        self.reloads = 0
+
+    def get_singleton(self, obj):
+        return dict(self.settings)
+
+    def update(self, obj, obj_id, patch):
+        self.settings.update(patch)
+
+    def reload_settings(self):
+        self.reloads += 1
+
+
+class SpamPolicyTests(unittest.TestCase):
+    def test_default_is_accept_everything(self):
+        from cli import spam
+        policy = spam.get(FakeSpamServer())
+        self.assertEqual(policy, {"enabled": True, "junk": 5.0, "reject": None})
+        self.assertIn("never", spam.describe(policy))
+
+    def test_set_and_clear_reject(self):
+        from cli import spam
+        server = FakeSpamServer()
+        self.assertEqual(spam.configure(server, reject=15)["reject"], 15.0)
+        self.assertEqual((server.settings["scoreReject"], server.reloads), (15.0, 1))
+        self.assertIsNone(spam.configure(server, reject_off=True)["reject"])
+        self.assertEqual(server.settings["scoreReject"], 0.0)
+
+    def test_reject_must_stay_above_junk(self):
+        from cli import spam
+        from cli.stalwart import StalwartError
+        server = FakeSpamServer(reject=15.0)
+        for change in ({"reject": 5}, {"reject": 4}, {"junk": 15}, {"junk": 0}):
+            with self.assertRaises(StalwartError, msg=str(change)):
+                spam.configure(server, **change)
+        self.assertEqual((server.settings["scoreSpam"], server.settings["scoreReject"], server.reloads), (5.0, 15.0, 0))
+
+    def test_setup_does_not_reload(self):
+        from cli import spam
+        server = FakeSpamServer()
+        spam.configure(server, reject=20, reload=False)
+        self.assertEqual((server.settings["scoreReject"], server.reloads), (20.0, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

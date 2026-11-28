@@ -7,7 +7,7 @@ import getpass
 import re
 import sys
 
-from . import bootstrap, doctor
+from . import bootstrap, doctor, spam
 from .config import Config, new_secret
 from .runtime import RuntimeError_, get_runtime
 from .stalwart import StalwartError
@@ -52,7 +52,8 @@ def cmd_init(args) -> int:
         sys.exit(f"error: {user!r} is not a valid mailbox name")
     cfg.save()
 
-    result = bootstrap.init(cfg, get_runtime(cfg), first_user=user or None, first_password=args.password)
+    result = bootstrap.init(cfg, get_runtime(cfg), first_user=user or None, first_password=args.password,
+                            spam_reject=args.spam_reject)
 
     print("\nh-mail is running.\n")
     if cfg["HMAIL_RUNTIME"] == "native":
@@ -124,6 +125,35 @@ def cmd_user_list(args) -> int:
     return 0
 
 
+def cmd_spam_show(args) -> int:
+    print(spam.describe(spam.get(bootstrap.admin_client(_initialised()))))
+    return 0
+
+
+def cmd_spam_set(args) -> int:
+    if args.junk is None and args.reject is None:
+        sys.exit("error: nothing to change; pass --reject <score|off> and/or --junk <score>")
+    off = args.reject == "off"
+    policy = spam.configure(bootstrap.admin_client(_initialised()), junk=args.junk,
+                            reject=None if off else args.reject, reject_off=off)
+    print(spam.describe(policy))
+    return 0
+
+
+def _score(value: str) -> float:
+    try:
+        score = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from None
+    if not 0 < score <= 10000:
+        raise argparse.ArgumentTypeError("a score must be greater than 0")
+    return score
+
+
+def _score_or_off(value: str):
+    return "off" if value.strip().lower() == "off" else _score(value)
+
+
 def _initialised() -> Config:
     cfg = Config.load()
     if not cfg.initialised:
@@ -143,6 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--user", help="name of the first mailbox; empty string skips")
     s.add_argument("--password", help="password for the first mailbox (generated if omitted)")
     s.add_argument("--runtime", choices=["docker", "native"], help="native is for development only")
+    s.add_argument("--spam-reject", type=_score, metavar="SCORE",
+                   help="refuse mail scoring this high during SMTP (default: accept it and file it in Spam)")
     s.set_defaults(fn=cmd_init)
 
     sub.add_parser("up", help="start the stack").set_defaults(fn=cmd_up)
@@ -155,6 +187,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("doctor", help="check DNS, reverse DNS, port 25, blocklists and certificates")
     s.add_argument("--probe-domain", default="gmail.com", help="domain whose MX is used to test outbound port 25")
     s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("spam", help="show or change what happens to high-scoring mail")
+    s.set_defaults(fn=cmd_spam_show)
+    ssub = s.add_subparsers(dest="spam_cmd")
+    ssub.add_parser("show", help="show the current thresholds").set_defaults(fn=cmd_spam_show)
+    a = ssub.add_parser("set", help="change the thresholds")
+    a.add_argument("--reject", type=_score_or_off, metavar="SCORE|off",
+                   help="refuse mail scoring this high during SMTP; `off` accepts everything")
+    a.add_argument("--junk", type=_score, metavar="SCORE", help="file mail scoring this high in Spam (default 5)")
+    a.set_defaults(fn=cmd_spam_set)
 
     s = sub.add_parser("user", help="manage mailboxes")
     usub = s.add_subparsers(dest="user_cmd", required=True)
