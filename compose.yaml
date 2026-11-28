@@ -77,7 +77,9 @@ services:
     image: caddy:${CADDY_VERSION}
     restart: unless-stopped
     environment:
-      HMAIL_DOMAIN: ${HMAIL_DOMAIN}
+      # Per mail domain: autoconfig, autodiscover, mta-sts, ua-auto-config.
+      # `hmail domain add` extends the list.
+      HMAIL_EDGE_HOSTS: ${HMAIL_EDGE_HOSTS:?run `hmail init` first}
       HMAIL_MAIL_HOST: ${HMAIL_MAIL_HOST}
       HMAIL_WEB_HOST: ${HMAIL_WEB_HOST}
       # Test hook, see caddy/Caddyfile. Leave unset in a real deployment.

@@ -180,10 +180,12 @@ def check_tls(host: str, port: int, timeout: float = 10) -> Check:
         return Check(FAIL, title, f"cannot connect: {e}")
 
 
-def run(cfg: Config, server: Stalwart, *, probe_domain: str = "gmail.com") -> list[Check]:
-    domain, mail_host, web_host = cfg["HMAIL_DOMAIN"], cfg["HMAIL_MAIL_HOST"], cfg["HMAIL_WEB_HOST"]
+def run(cfg: Config, server: Stalwart, *, domains: list[str] | None = None,
+        probe_domain: str = "gmail.com") -> list[Check]:
+    mail_host, web_host = cfg["HMAIL_MAIL_HOST"], cfg["HMAIL_WEB_HOST"]
     checks, ips = check_addresses(mail_host)
-    checks += check_dns(expected_records(server, domain), domain)
+    for domain in domains or [cfg["HMAIL_DOMAIN"]]:
+        checks += check_dns(expected_records(server, domain), domain)
     checks.append(check_outbound_25(probe_domain))
     checks += check_blocklist(ips)
     if ips:

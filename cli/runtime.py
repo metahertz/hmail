@@ -66,6 +66,9 @@ class Runtime:
     def adapt_defaults(self, server) -> None:
         """Last setup step, for changes that depend on reading the server's defaults."""
 
+    def refresh_edge(self) -> None:
+        """Make the HTTPS front end serve the hostnames now listed in HMAIL_EDGE_HOSTS."""
+
 
 def _listener(name: str, protocol: str, port: int, *, tls: bool, implicit: bool = False) -> dict:
     return {"name": name, "protocol": protocol, "bind": {f"[::]:{port}": True},
@@ -74,7 +77,7 @@ def _listener(name: str, protocol: str, port: int, *, tls: bool, implicit: bool 
 
 class DockerRuntime(Runtime):
     name = "docker"
-    SMTP_PORT = 25
+    SMTP_PORT, SUBMISSION_PORT = 25, 587
 
     def __init__(self, cfg: Config):
         super().__init__(cfg)
@@ -109,6 +112,10 @@ class DockerRuntime(Runtime):
 
     def down(self):
         self._run("down")
+
+    def refresh_edge(self):
+        # Compose recreates only Caddy, because only its environment changed.
+        self._run("up", "-d", "--no-deps", "caddy", env={"HMAIL_RECOVERY_MODE": "", "HMAIL_RECOVERY_ADMIN": ""})
 
     def bootstrap_overrides(self):
         return {"tracer": {"@type": "Stdout", "enable": True, "level": "info", "ansi": False}}

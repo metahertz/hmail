@@ -42,12 +42,57 @@ Then:
 ./hmail doctor   # checks DNS, reverse DNS, port 25, blocklists, certificates
 ```
 
-Other commands: `hmail up`, `hmail down`, `hmail user add <name>`,
-`hmail user list`, `hmail spam`.
+Other commands: `hmail up`, `hmail down`, `hmail user`, `hmail domain`,
+`hmail directory`, `hmail spam`.
 
 `.env` holds every generated secret, including the administrator password and
 the worker account's password, which can open any mailbox. Keep it private and
 back it up.
+
+## Mailboxes, aliases and domains
+
+```sh
+./hmail user add bob                       # bob@<domain>; prints a generated password
+./hmail user passwd bob                    # set a new password
+./hmail user alias add bob sales           # sales@<domain> also lands in bob's mailbox
+./hmail user alias remove bob sales
+./hmail user list                          # mailboxes and their aliases
+./hmail user remove bob                    # deletes the mailbox and all of its mail
+```
+
+A mailbox has one primary address, which is its login for the webmail, IMAP and
+SMTP. Aliases deliver to the same mailbox, and the owner can send from them:
+the webmail offers each one as a sender identity. `name+anything@<domain>`
+reaches `name@<domain>` without any setup.
+
+A logged-in user can only send mail whose From header is the address they are
+sending as, which must be their own address or one of their aliases; anything
+else is refused with a 550. Mail clients must therefore use the same address
+for the envelope sender and the From header, which is what they do when an
+alias is set up as its own identity.
+
+To host more than one domain on the same server:
+
+```sh
+./hmail domain add example.net             # creates DKIM keys, prints the DNS records
+./hmail user alias add bob bob@example.net # an existing mailbox gains an address on it
+./hmail user add carol@example.net         # or a mailbox lives on it
+./hmail domain list
+./hmail domain remove example.net          # only once no address uses it
+```
+
+Every domain's mail is signed with that domain's own DKIM key. The new domain's
+MX record points at the existing mail hostname, so no extra IP address or
+reverse DNS is needed. `hmail dns` and `hmail doctor` cover all hosted domains.
+Under Docker, adding or removing a domain restarts Caddy (a few seconds) so it
+can serve the domain's autoconfig and MTA-STS hostnames.
+
+Users cannot see which other mailboxes exist on the server. If everyone on it
+knows each other and you want address lookup for sharing and autocomplete:
+
+```sh
+./hmail directory on      # `off` to hide them again; no argument shows the setting
+```
 
 ## Spam and sender checks
 

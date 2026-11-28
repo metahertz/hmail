@@ -142,6 +142,30 @@ def worker_container_checks(check, cfg) -> None:
           seen.returncode == 0 and '"hmail-snooze"' in seen.stdout and "pluginsEnabled" in seen.stdout, seen.stdout[-300:])
 
 
+def second_domain_checks(check, hmail: list[str]) -> None:
+    """`hmail domain add` through the real CLI: the part that reconfigures Caddy."""
+    policy = "/.well-known/mta-sts.txt"
+    status, _, body = fetch_when_up("https", f"mta-sts.{DOMAIN}", policy)
+    check("the MTA-STS policy is served for the primary domain", status == 200 and b"STSv1" in body, f"HTTP {status}")
+    added = run(*hmail, "domain", "add", "example.net")
+    check("hmail domain add succeeds and prints the new domain's DKIM record",
+          added.returncode == 0 and "_domainkey.example.net" in added.stdout, added.stdout[-600:])
+    status, _, body = (0, {}, b"")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:  # Caddy is being recreated with the longer host list
+        try:
+            status, _, body = fetch("https", "mta-sts.example.net", policy)
+            if status == 200:
+                break
+        except OSError as e:
+            body = str(e).encode()
+        time.sleep(2)
+    check("Caddy serves the new domain's MTA-STS policy", status == 200 and MAIL_HOST.encode() in body,
+          f"HTTP {status}: {body[:200]!r}")
+    status, _, _ = fetch_when_up("https", WEB_HOST, "/")
+    check("the webmail is still served after Caddy was reconfigured", 200 <= status < 400, f"HTTP {status}")
+
+
 def main() -> int:
     keep = "--keep" in sys.argv[1:]
     if (ROOT / ".env").exists():
@@ -169,16 +193,25 @@ def main() -> int:
             checks.mail_checks(report, cfg, runtime, imap)
             checks.snooze_checks(report, cfg)
             checks.spam_checks(report, cfg, runtime)
+            checks.account_checks(report, cfg, runtime)
+            checks.submission_checks(report, cfg, runtime)
             worker_container_checks(check, cfg)
             mail_port_checks(check, checks.PASSWORD)
             container_checks(check)
             edge_checks(check, checks.PASSWORD)
+            second_domain_checks(check, hmail)
 
             down, up = run(*hmail, "down"), run(*hmail, "up")
             check("hmail down then up succeeds", down.returncode == 0 and up.returncode == 0, down.stdout + up.stdout)
             listed = run(*hmail, "user", "list").stdout
             check("accounts survive a restart", f"alice@{DOMAIN}" in listed and f"bob@{DOMAIN}" in listed, listed)
             check("mail survives a restart", checks.wait_delivered(imap, 30))
+            from cli import bootstrap
+            asn = bootstrap.admin_client(cfg).get_singleton("Asn")["@type"]
+            check("the IP-table download stays off after a restart", asn == "Disabled", asn)
+            status, _, _ = fetch_when_up("https", "mta-sts.example.net", "/.well-known/mta-sts.txt")
+            check("the second domain survives a restart", status == 200 and "example.net" in run(*hmail, "domain", "list").stdout,
+                  f"HTTP {status}")
             container_checks(check)
     except Exception as e:  # report it as a failed check so the logs below are still printed
         check("test ran to completion", False, f"{type(e).__name__}: {e}")

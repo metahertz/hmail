@@ -18,23 +18,19 @@ from cli.stalwart import CORE, MAIL, Stalwart, StalwartError
 
 FOLDER = "Snoozed"
 KEYWORD_RE = re.compile(r"^hmail-snooze-(\d{1,12})$")
-PRINCIPALS = "urn:ietf:params:jmap:principals"
 PAGE = 500
 
 
 def list_mailbox_users(worker: Stalwart) -> list[str]:
     """Login names of every person with a mailbox, except the worker itself.
 
-    Uses the JMAP directory, which any account may read while Stalwart's
-    ``Sharing.allowDirectoryQueries`` is on (`hmail init` turns it on), so the
-    worker needs no administrator rights.
+    Reads the server's account list, which `hmail init` permits the worker
+    account to do (read only). The user-facing directory is not used: it is
+    switched off unless the operator runs `hmail directory on`.
     """
-    session = worker.session()
-    account = session["primaryAccounts"][PRINCIPALS]
-    result = worker.call1("Principal/get", {"accountId": account, "ids": None}, [CORE, PRINCIPALS])
-    me = session["username"].lower()
-    return sorted(p["email"] for p in result["list"]
-                  if p.get("type") == "individual" and p.get("email") and p["email"].lower() != me)
+    me = worker.session()["username"].lower()
+    return sorted(a["emailAddress"] for a in worker.get("Account")
+                  if a.get("@type") == "User" and a.get("emailAddress") and a["emailAddress"].lower() != me)
 
 
 def wake_time(keywords: dict) -> int | None:

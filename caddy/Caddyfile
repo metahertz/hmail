@@ -17,15 +17,17 @@
 	reverse_proxy webmail:3000
 }
 
-# Mail server over HTTPS: JMAP, CalDAV/CardDAV, admin UI, client
-# autoconfiguration and the MTA-STS policy.
-{$HMAIL_MAIL_HOST}, autoconfig.{$HMAIL_DOMAIN}, autodiscover.{$HMAIL_DOMAIN}, mta-sts.{$HMAIL_DOMAIN}, ua-auto-config.{$HMAIL_DOMAIN} {
+# Mail server over HTTPS: JMAP, CalDAV/CardDAV, admin UI, and for every mail
+# domain the client autoconfiguration and MTA-STS hostnames (HMAIL_EDGE_HOSTS,
+# a comma-separated list kept up to date by `hmail domain add`).
+{$HMAIL_MAIL_HOST}, {$HMAIL_EDGE_HOSTS} {
 	reverse_proxy stalwart:8080
 }
 
-# Plain HTTP on the mail hostnames: ACME challenges for Stalwart, everything
-# else redirected to HTTPS.
-http://{$HMAIL_MAIL_HOST}, http://autoconfig.{$HMAIL_DOMAIN}, http://autodiscover.{$HMAIL_DOMAIN}, http://mta-sts.{$HMAIL_DOMAIN}, http://ua-auto-config.{$HMAIL_DOMAIN} {
+# Plain HTTP on the mail hostname: ACME challenges for Stalwart's certificate
+# (issued for this hostname only), everything else redirected to HTTPS. The
+# other hostnames get Caddy's automatic redirect.
+http://{$HMAIL_MAIL_HOST} {
 	handle /.well-known/acme-challenge/* {
 		reverse_proxy stalwart:8080
 	}

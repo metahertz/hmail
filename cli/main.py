@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import re
 import sys
 
-from . import bootstrap, doctor, spam
+from . import accounts, bootstrap, doctor, spam
 from .config import Config, new_secret
 from .runtime import RuntimeError_, get_runtime
 from .stalwart import StalwartError
 
-HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+HOST_RE = accounts.HOST_RE
 
 
 def _ask(prompt: str, default: str | None = None) -> str:
@@ -43,12 +42,13 @@ def cmd_init(args) -> int:
     cfg["HMAIL_WEB_HOST"] = _host(args.web_host or _ask("Webmail hostname", f"mail.{domain}"), "hostname")
     if cfg["HMAIL_MAIL_HOST"] == cfg["HMAIL_WEB_HOST"]:
         sys.exit("error: the mail server and webmail need different hostnames (both serve HTTPS paths that collide)")
+    cfg["HMAIL_EDGE_HOSTS"] = accounts.edge_hosts([domain], domain)
     acme = args.acme_email if args.acme_email is not None else _ask("Email for Let's Encrypt (empty to skip TLS automation)", "")
     cfg["HMAIL_ACME_EMAIL"] = acme
     if cfg["HMAIL_RUNTIME"] == "native":
         cfg["HMAIL_MGMT_URL"] = "http://127.0.0.1:18080"
     user = args.user if args.user is not None else _ask("First mailbox name (before the @, empty to skip)", "")
-    if user and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", user):
+    if user and not accounts.LOCAL_RE.match(user):
         sys.exit(f"error: {user!r} is not a valid mailbox name")
     cfg.save()
 
@@ -86,42 +86,142 @@ def cmd_down(args) -> int:
 
 def cmd_dns(args) -> int:
     cfg = _initialised()
-    domain = args.domain or cfg["HMAIL_DOMAIN"]
-    records = doctor.expected_records(bootstrap.admin_client(cfg), domain)
-    print(f"Create these records at the DNS provider for {domain}:\n")
-    print(doctor.format_records(records))
-    print(f"\nAlso point {cfg['HMAIL_MAIL_HOST']} and {cfg['HMAIL_WEB_HOST']} (A/AAAA) at this server,")
+    server = bootstrap.admin_client(cfg)
+    domains = [args.domain] if args.domain else _domains(cfg, server)
+    for domain in domains:
+        print(f"Create these records at the DNS provider for {domain}:\n")
+        print(doctor.format_records(doctor.expected_records(server, domain)) + "\n")
+    print(f"Also point {cfg['HMAIL_MAIL_HOST']} and {cfg['HMAIL_WEB_HOST']} (A/AAAA) at this server,")
     print(f"and set the server IP's reverse DNS (PTR) to {cfg['HMAIL_MAIL_HOST']}.")
     return 0
 
 
 def cmd_doctor(args) -> int:
     cfg = _initialised()
-    checks = doctor.run(cfg, bootstrap.admin_client(cfg), probe_domain=args.probe_domain)
+    server = bootstrap.admin_client(cfg)
+    checks = doctor.run(cfg, server, domains=_domains(cfg, server), probe_domain=args.probe_domain)
     print(doctor.render(checks))
     return 1 if any(c.status == doctor.FAIL for c in checks) else 0
 
 
+def _domains(cfg: Config, server) -> list[str]:
+    """Every hosted mail domain, the primary one first."""
+    primary = cfg["HMAIL_DOMAIN"]
+    return [primary] + sorted(d for d in accounts.domain_ids(server) if d != primary)
+
+
+def _new_password(given: str | None) -> tuple[str, bool]:
+    """The password to set and whether it was generated (and so must be shown)."""
+    if given:
+        return given, False
+    if sys.stdin.isatty():
+        typed = getpass.getpass("Password (empty to generate): ")
+        if typed:
+            return typed, False
+    return new_secret(12), True
+
+
 def cmd_user_add(args) -> int:
     cfg = _initialised()
-    password = args.password
-    generated = False
-    if not password:
-        if sys.stdin.isatty():
-            password = getpass.getpass("Password (empty to generate): ")
-        if not password:
-            password, generated = new_secret(12), True
-    bootstrap.create_user(bootstrap.admin_client(cfg), args.name, password, description=args.description)
-    print(f"Created {args.name}@{cfg['HMAIL_DOMAIN']}" + (f" with password {password}" if generated else ""))
+    password, generated = _new_password(args.password)
+    address = accounts.add_user(bootstrap.admin_client(cfg), args.name, password, cfg["HMAIL_DOMAIN"],
+                                description=args.description)
+    print(f"Created {address}" + (f" with password {password}" if generated else ""))
     return 0
 
 
 def cmd_user_list(args) -> int:
     cfg = _initialised()
-    for a in bootstrap.admin_client(cfg).get("Account"):
-        if a.get("@type") == "User":
-            role = a.get("roles", {}).get("@type", "")
-            print(f"{a.get('emailAddress', a['name']):<40} {role:<6} {a.get('description') or ''}")
+    for user in accounts.list_users(bootstrap.admin_client(cfg)):
+        note = "admin" if user["admin"] else ""
+        print(f"{user['address']:<40} {note:<6} {user['description']}".rstrip())
+        for alias in user["aliases"]:
+            print(f"    also receives  {alias}")
+    return 0
+
+
+def cmd_user_passwd(args) -> int:
+    cfg = _initialised()
+    password, generated = _new_password(args.password)
+    address = accounts.set_password(bootstrap.admin_client(cfg), args.user, password, cfg["HMAIL_DOMAIN"])
+    print(f"Password changed for {address}" + (f": {password}" if generated else ""))
+    return 0
+
+
+def cmd_user_remove(args) -> int:
+    cfg = _initialised()
+    server = bootstrap.admin_client(cfg)
+    address = accounts.find_user(server, args.user, cfg["HMAIL_DOMAIN"])["address"]
+    if not args.yes:
+        if not sys.stdin.isatty():
+            sys.exit(f"error: removing {address} deletes all of its mail; pass --yes to confirm")
+        if input(f"Delete {address} and all of its mail? Type the address to confirm: ").strip().lower() != address:
+            sys.exit("Not removed.")
+    accounts.remove_user(server, address, cfg["HMAIL_DOMAIN"], protected=(cfg["HMAIL_WORKER_USER"],))
+    print(f"Removed {address}")
+    return 0
+
+
+def cmd_alias_add(args) -> int:
+    cfg = _initialised()
+    user, alias = accounts.add_alias(bootstrap.admin_client(cfg), args.user, args.address, cfg["HMAIL_DOMAIN"])
+    print(f"{user} now also receives, and can send as, {alias}")
+    return 0
+
+
+def cmd_alias_remove(args) -> int:
+    cfg = _initialised()
+    user, alias = accounts.remove_alias(bootstrap.admin_client(cfg), args.user, args.address, cfg["HMAIL_DOMAIN"])
+    print(f"{alias} removed from {user}")
+    return 0
+
+
+def _sync_edge(cfg: Config, server) -> None:
+    """Have the HTTPS front end serve exactly the hosted domains' hostnames."""
+    hosts = accounts.edge_hosts(list(accounts.domain_ids(server)), cfg["HMAIL_DOMAIN"])
+    if cfg.get("HMAIL_EDGE_HOSTS") != hosts:
+        cfg["HMAIL_EDGE_HOSTS"] = hosts
+        cfg.save()
+        get_runtime(cfg).refresh_edge()
+
+
+def cmd_domain_add(args) -> int:
+    cfg = _initialised()
+    server = bootstrap.admin_client(cfg)
+    domain = accounts.add_domain(server, args.domain)
+    _sync_edge(cfg, server)
+    print(f"{domain} added. Create these records at its DNS provider:\n")
+    print(doctor.format_records(doctor.expected_records(server, domain)))
+    print(f"\nThen give mailboxes an address on it: `hmail user add <name>@{domain}`")
+    print(f"or `hmail user alias add <mailbox> <name>@{domain}`.")
+    return 0
+
+
+def cmd_domain_list(args) -> int:
+    cfg = _initialised()
+    server = bootstrap.admin_client(cfg)
+    for domain in _domains(cfg, server):
+        print(domain + ("  (primary)" if domain == cfg["HMAIL_DOMAIN"] else ""))
+    return 0
+
+
+def cmd_domain_remove(args) -> int:
+    cfg = _initialised()
+    server = bootstrap.admin_client(cfg)
+    domain = accounts.remove_domain(server, args.domain, cfg["HMAIL_DOMAIN"])
+    _sync_edge(cfg, server)
+    print(f"{domain} removed. Its DNS records can be deleted.")
+    return 0
+
+
+def cmd_directory(args) -> int:
+    server = bootstrap.admin_client(_initialised())
+    if args.state:
+        accounts.set_directory_visible(server, args.state == "on")
+    if accounts.directory_visible(server):
+        print("User directory: on. Anyone with a mailbox can look up the other mailboxes on this server.")
+    else:
+        print("User directory: off. Users cannot see which other mailboxes exist.")
     return 0
 
 
@@ -181,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("down", help="stop the stack").set_defaults(fn=cmd_down)
 
     s = sub.add_parser("dns", help="print the DNS records this deployment needs")
-    s.add_argument("--domain")
+    s.add_argument("--domain", help="only this domain (default: every hosted domain)")
     s.set_defaults(fn=cmd_dns)
 
     s = sub.add_parser("doctor", help="check DNS, reverse DNS, port 25, blocklists and certificates")
@@ -198,14 +298,44 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--junk", type=_score, metavar="SCORE", help="file mail scoring this high in Spam (default 5)")
     a.set_defaults(fn=cmd_spam_set)
 
-    s = sub.add_parser("user", help="manage mailboxes")
+    s = sub.add_parser("user", help="manage mailboxes and their extra addresses")
     usub = s.add_subparsers(dest="user_cmd", required=True)
     a = usub.add_parser("add", help="create a mailbox")
-    a.add_argument("name", help="the part before the @")
+    a.add_argument("name", help="the part before the @, or a full address on another hosted domain")
     a.add_argument("--password")
     a.add_argument("--description")
     a.set_defaults(fn=cmd_user_add)
-    usub.add_parser("list", help="list mailboxes").set_defaults(fn=cmd_user_list)
+    usub.add_parser("list", help="list mailboxes and their aliases").set_defaults(fn=cmd_user_list)
+    a = usub.add_parser("passwd", help="set a mailbox's password")
+    a.add_argument("user")
+    a.add_argument("--password", help="generated if omitted when not at a terminal")
+    a.set_defaults(fn=cmd_user_passwd)
+    a = usub.add_parser("remove", help="delete a mailbox and all of its mail")
+    a.add_argument("user")
+    a.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    a.set_defaults(fn=cmd_user_remove)
+    a = usub.add_parser("alias", help="extra addresses that deliver to a mailbox")
+    asub = a.add_subparsers(dest="alias_cmd", required=True)
+    for name, fn, text in (("add", cmd_alias_add, "give a mailbox another address"),
+                           ("remove", cmd_alias_remove, "take an address away from a mailbox")):
+        b = asub.add_parser(name, help=text)
+        b.add_argument("user", help="the mailbox, by its primary address")
+        b.add_argument("address", help="the alias: a name, or a full address on any hosted domain")
+        b.set_defaults(fn=fn)
+
+    s = sub.add_parser("domain", help="manage the mail domains this server hosts")
+    dsub = s.add_subparsers(dest="domain_cmd", required=True)
+    a = dsub.add_parser("add", help="host another domain and print its DNS records")
+    a.add_argument("domain")
+    a.set_defaults(fn=cmd_domain_add)
+    dsub.add_parser("list", help="list hosted domains").set_defaults(fn=cmd_domain_list)
+    a = dsub.add_parser("remove", help="stop hosting a domain that has no addresses left")
+    a.add_argument("domain")
+    a.set_defaults(fn=cmd_domain_remove)
+
+    s = sub.add_parser("directory", help="show or change whether users can look up each other")
+    s.add_argument("state", nargs="?", choices=["on", "off"])
+    s.set_defaults(fn=cmd_directory)
     return p
 
 

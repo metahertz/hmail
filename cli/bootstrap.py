@@ -15,6 +15,7 @@ management API, so setup is a three-step dance:
 from __future__ import annotations
 
 import secrets
+from pathlib import Path
 
 from . import spam
 from .config import Config, new_secret
@@ -23,6 +24,7 @@ from .stalwart import Stalwart, StalwartError
 
 LETSENCRYPT = "https://acme-v02.api.letsencrypt.org/directory"
 WORKER_NAME = "hmail-worker"
+SUBMISSION_SCRIPT = "hmail-submission"
 
 
 def settings_plan(runtime: Runtime) -> list[dict]:
@@ -33,11 +35,18 @@ def settings_plan(runtime: Runtime) -> list[dict]:
         # Requests carry an Authorization header, never cookies, so allowing any
         # origin does not expose ambient credentials.
         {"@type": "update", "object": "Http", "value": {"usePermissiveCors": True}},
-        # Lets the webmail resolve other local users for sharing and autocomplete.
-        {"@type": "update", "object": "Sharing", "value": {"allowDirectoryQueries": True}},
-        # By default Stalwart downloads IP-to-ASN/country tables from github.com
-        # every day. They only feed spam-score hints; off keeps the server quiet.
-        {"@type": "update", "object": "Asn", "value": {"@type": "Disabled"}},
+        # Users cannot look up the server's other mailboxes unless the operator
+        # opts in with `hmail directory on` (it feeds sharing and autocomplete).
+        {"@type": "update", "object": "Sharing", "value": {"allowDirectoryQueries": False}},
+        # Logged-in users may only put their own address in the From header;
+        # see submission.sieve. Mail arriving from other servers is not affected.
+        {"@type": "create", "object": "SieveSystemScript", "value": {"submission": {
+            "name": SUBMISSION_SCRIPT, "isActive": True,
+            "description": "h-mail: the From header must match the address being sent as. Do not delete.",
+            "contents": (Path(__file__).parent / "submission.sieve").read_text()}}},
+        {"@type": "update", "object": "MtaStageData", "value": {"script": {
+            "match": {"0": {"if": "!is_empty(authenticated_as)", "then": f"'{SUBMISSION_SCRIPT}'"}},
+            "else": "false"}}},
         *runtime.settings_overrides(),
     ]
 
@@ -59,12 +68,14 @@ def create_worker_account(server: Stalwart, domain_id: str, password: str) -> No
     """Service account that h-mail's worker uses to act on mailboxes.
 
     It holds the ``impersonate`` permission, so it can open a JMAP session as
-    ``<user>%hmail-worker@<domain>`` without ever knowing a user's password.
+    ``<user>%hmail-worker@<domain>`` without ever knowing a user's password,
+    and may read the account list to know which mailboxes exist. It cannot
+    change accounts or any other setting.
     """
     create_user(server, WORKER_NAME, password, domain_id=domain_id,
                 description="h-mail worker service account (snooze, import, AI). Do not delete.",
-                extra={"permissions": {"@type": "Merge", "enabledPermissions": {"impersonate": True},
-                                       "disabledPermissions": {}}})
+                extra={"permissions": {"@type": "Merge", "disabledPermissions": {}, "enabledPermissions": {
+                    "impersonate": True, "sysAccountGet": True, "sysAccountQuery": True}}})
 
 
 def enable_acme(server: Stalwart, domain_id: str, email: str, directory: str = LETSENCRYPT) -> None:
@@ -135,6 +146,12 @@ def init(cfg: Config, runtime: Runtime, *, first_user: str | None, first_passwor
     runtime.up()
     live = Stalwart(url, cfg["HMAIL_ADMIN_USER"], cfg["HMAIL_ADMIN_PASSWORD"])
     live.wait_ready(120)
+    # By default Stalwart downloads IP-to-ASN/country tables from github.com
+    # every day. They only feed spam-score hints; off keeps the server quiet.
+    # Set here because the first normal start puts this setting back to its
+    # default, undoing a value written in recovery mode.
+    live.update("Asn", "singleton", {"@type": "Disabled"})
+    live.reload_settings()
     return result
 
 

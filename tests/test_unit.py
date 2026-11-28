@@ -169,5 +169,88 @@ class SpamPolicyTests(unittest.TestCase):
         self.assertEqual((server.settings["scoreReject"], server.reloads), (20.0, 0))
 
 
+class FakeAccountServer:
+    """Just enough of the management API for cli.accounts: two domains, three accounts."""
+
+    def __init__(self):
+        self.domains = [{"id": "d1", "name": "example.org"}, {"id": "d2", "name": "example.net"}]
+        self.accounts = [
+            {"id": "a1", "@type": "User", "name": "admin", "domainId": "d1", "emailAddress": "admin@example.org",
+             "roles": {"@type": "Admin"}, "aliases": {}, "credentials": {"0": {"@type": "Password"}}},
+            {"id": "a2", "@type": "User", "name": "alice", "domainId": "d1", "emailAddress": "alice@example.org",
+             "roles": {"@type": "User"}, "credentials": {"0": {"@type": "AppPassword"}, "1": {"@type": "Password"}},
+             "aliases": {"0": {"name": "sales", "domainId": "d1"}, "1": {"name": "alice", "domainId": "d2"}}},
+            {"id": "a3", "@type": "Group", "name": "staff", "domainId": "d1", "emailAddress": "staff@example.org"},
+        ]
+        self.updates, self.destroyed = [], []
+
+    def get(self, obj, ids=None):
+        return {"Domain": self.domains, "Account": self.accounts, "DkimSignature": []}[obj]
+
+    def update(self, obj, obj_id, patch):
+        self.updates.append((obj, obj_id, patch))
+
+    def destroy(self, obj, ids):
+        self.destroyed.append((obj, ids))
+
+
+class AccountTests(unittest.TestCase):
+    def setUp(self):
+        from cli import accounts
+        from cli.stalwart import StalwartError
+        self.accounts, self.error, self.server = accounts, StalwartError, FakeAccountServer()
+
+    def test_split_address(self):
+        split = self.accounts.split_address
+        self.assertEqual(split("Alice", "example.org"), ("alice", "example.org"))
+        self.assertEqual(split("a.b-c@Example.NET.", "example.org"), ("a.b-c", "example.net"))
+        for bad in ("", "a+b", "a b", ".a", "a.", "a@b", "a@@example.org", "a@-x.org"):
+            with self.assertRaises(self.error, msg=bad):
+                split(bad, "example.org")
+
+    def test_edge_hosts_lists_primary_first(self):
+        hosts = self.accounts.edge_hosts(["b.example", "example.org", "a.example"], "example.org").split(", ")
+        self.assertEqual(len(hosts), 12)
+        self.assertEqual(hosts[0], "autoconfig.example.org")
+        self.assertEqual([h for h in hosts if h.startswith("mta-sts.")],
+                         ["mta-sts.example.org", "mta-sts.a.example", "mta-sts.b.example"])
+
+    def test_list_users_skips_groups_and_names_aliases(self):
+        users = self.accounts.list_users(self.server)
+        self.assertEqual([u["address"] for u in users], ["admin@example.org", "alice@example.org"])
+        self.assertEqual(users[1]["aliases"], ["alice@example.net", "sales@example.org"])
+
+    def test_find_user_matches_primary_addresses_only(self):
+        find = self.accounts.find_user
+        self.assertEqual(find(self.server, "ALICE", "example.org")["account"]["id"], "a2")
+        with self.assertRaisesRegex(self.error, "no mailbox sales@example.org"):
+            find(self.server, "sales", "example.org")
+
+    def test_remove_alias_keeps_the_others(self):
+        self.accounts.remove_alias(self.server, "alice", "sales", "example.org")
+        self.assertEqual(self.server.updates, [("Account", "a2", {"aliases": {"0": {"name": "alice", "domainId": "d2"}}})])
+        with self.assertRaisesRegex(self.error, "has no alias"):
+            self.accounts.remove_alias(self.server, "alice", "nope", "example.org")
+
+    def test_alias_on_unhosted_domain_names_the_fix(self):
+        with self.assertRaisesRegex(self.error, "hmail domain add example.com"):
+            self.accounts.add_alias(self.server, "alice", "alice@example.com", "example.org")
+
+    def test_password_patch_targets_the_password_credential(self):
+        self.accounts.set_password(self.server, "alice", "s3cret", "example.org")
+        self.assertEqual(self.server.updates, [("Account", "a2", {"credentials/1/secret": "s3cret"})])
+
+    def test_protected_accounts_and_domains_are_not_removed(self):
+        with self.assertRaisesRegex(self.error, "administrator"):
+            self.accounts.remove_user(self.server, "admin", "example.org")
+        with self.assertRaisesRegex(self.error, "used by h-mail"):
+            self.accounts.remove_user(self.server, "alice", "example.org", protected=("Alice@example.org",))
+        with self.assertRaisesRegex(self.error, "primary"):
+            self.accounts.remove_domain(self.server, "example.org", "example.org")
+        with self.assertRaisesRegex(self.error, "alice@example.org"):
+            self.accounts.remove_domain(self.server, "example.net", "example.org")
+        self.assertEqual(self.server.destroyed, [])
+
+
 if __name__ == "__main__":
     unittest.main()

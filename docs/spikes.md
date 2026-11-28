@@ -71,8 +71,11 @@ How it is installed without the admin dashboard or a fork:
   can be shown only for mail with or without a keyword (`hasKeyword`,
   `notKeyword`, trailing `*` allowed).
 - There is no plugin API to create a folder, so the worker creates `Snoozed`.
-- The worker finds mailboxes with JMAP `Principal/get`, which any account may
-  call while `Sharing.allowDirectoryQueries` is on. It needs no admin rights.
+- The worker finds mailboxes by reading the account list (`x:Account/get`), for
+  which its account holds the read-only `sysAccountGet` and `sysAccountQuery`
+  permissions. Passwords come back masked, and it cannot change accounts or read
+  other settings. It does not use the JMAP directory (`Principal/get`), which
+  only lists other users while `hmail directory on` is set.
 
 Original notes, from reading the source:
 
