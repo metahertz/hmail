@@ -1,0 +1,76 @@
+# h-mail
+
+A self-hosted, Gmail-style mail service with no required cloud accounts,
+assembled from existing open-source parts:
+
+| Layer | Component |
+|---|---|
+| Mail server (SMTP, IMAP, JMAP, CalDAV/CardDAV, Sieve, spam filter, DKIM) | [Stalwart](https://github.com/stalwartlabs/stalwart) |
+| Webmail | [Bulwark Webmail](https://github.com/bulwarkmail/webmail) |
+| HTTPS edge | [Caddy](https://caddyserver.com) |
+| Setup and operations | the `hmail` CLI in this repository |
+
+Status: early. The setup flow, DNS tooling and base stack exist; snooze, local
+AI, Gmail import, backup and upgrade tooling are not built yet. See
+[docs/spikes.md](docs/spikes.md) for what has been verified so far.
+
+## Requirements
+
+- A server with a static public IP, outbound port 25 open, and the ability to
+  set reverse DNS (PTR). Many providers block port 25 until asked.
+- Docker with the Compose plugin, and Python 3.10+.
+- A domain whose DNS you control.
+
+## Install
+
+```sh
+./hmail init
+```
+
+It asks for the mail domain, two hostnames and a Let's Encrypt contact, then
+bootstraps Stalwart, creates the first mailbox and starts everything. Two
+hostnames are needed because the mail server and the webmail cannot share one:
+
+- `mx.<domain>`: the mail server (MX target, IMAP/SMTP, JMAP, admin UI)
+- `mail.<domain>`: the webmail
+
+Then:
+
+```sh
+./hmail dns      # the DNS records to create
+./hmail doctor   # checks DNS, reverse DNS, port 25, blocklists, certificates
+```
+
+Other commands: `hmail up`, `hmail down`, `hmail user add <name>`,
+`hmail user list`.
+
+`.env` holds every generated secret, including the administrator password and
+the worker account's password, which can open any mailbox. Keep it private and
+back it up.
+
+## Development without Docker
+
+```sh
+./hmail init --runtime native --domain example.org --acme-email "" --user alice
+python3 -m unittest discover -s tests -t .   # unit tests
+python3 tests/integration_native.py          # bootstraps a throwaway server
+```
+
+The native runtime downloads the Stalwart release binary into `.dev/` and runs
+it on ports 18080 (HTTP), 2525, 2587 and 2143 without TLS. It is for
+development only and does not start the webmail or Caddy.
+
+The Docker Compose stack is tested in GitHub Actions
+(`.github/workflows/ci.yml`), which runs `tests/integration_docker.py`: a real
+`./hmail init`, mail flow, the TLS mail ports, Caddy routing and a restart. To
+run it on a machine with Docker:
+
+```sh
+python3 tests/integration_docker.py   # refuses to run if .env exists
+```
+
+It deletes the deployment it creates (containers, volumes and `.env`).
+
+## Licence
+
+Stalwart and Bulwark are AGPL-3.0, so a combined distribution is too.

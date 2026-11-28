@@ -1,0 +1,85 @@
+name: hmail
+
+# Values come from .env, which `hmail init` writes. Do not start this file by
+# hand before running `hmail init`: Stalwart must be bootstrapped first.
+
+services:
+  stalwart:
+    image: stalwartlabs/stalwart:${STALWART_VERSION:?run `hmail init` first}
+    hostname: ${HMAIL_MAIL_HOST:?run `hmail init` first}
+    restart: unless-stopped
+    environment:
+      # Both are empty in normal operation. `hmail init` sets them for the
+      # duration of setup only; a recovery admin left set is a standing backdoor.
+      STALWART_RECOVERY_MODE: ${HMAIL_RECOVERY_MODE:-}
+      STALWART_RECOVERY_ADMIN: ${HMAIL_RECOVERY_ADMIN:-}
+    ports:
+      - "25:25"       # SMTP (server to server)
+      - "465:465"     # submission, implicit TLS
+      - "587:587"     # submission, STARTTLS
+      - "993:993"     # IMAP, implicit TLS
+      - "4190:4190"   # ManageSieve
+      # Management API for the `hmail` CLI; loopback only.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - stalwart-etc:/etc/stalwart
+      - stalwart-data:/var/lib/stalwart
+    networks: [hmail]
+
+  webmail:
+    image: ghcr.io/bulwarkmail/webmail:${BULWARK_VERSION}
+    restart: unless-stopped
+    environment:
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      APP_NAME: h-mail
+      JMAP_SERVER_URL: https://${HMAIL_MAIL_HOST}
+      STALWART_FEATURES: "true"
+      SESSION_SECRET: ${HMAIL_SESSION_SECRET}
+      SETTINGS_SYNC_ENABLED: "true"
+      TRUSTED_PROXY_DEPTH: "1"
+      # Pinned on from the environment so it cannot be switched off in the admin
+      # panel: no telemetry, update checks, extension directory, favicon lookups,
+      # public translation API or push relay.
+      NO_THIRD_PARTY_TRAFFIC: "1"
+      BULWARK_TELEMETRY_DISABLED: "1"
+      BULWARK_UPDATE_CHECK: "off"
+    volumes:
+      - webmail-data:/app/data
+    depends_on: [stalwart]
+    networks: [hmail]
+
+  caddy:
+    image: caddy:${CADDY_VERSION}
+    restart: unless-stopped
+    environment:
+      HMAIL_DOMAIN: ${HMAIL_DOMAIN}
+      HMAIL_MAIL_HOST: ${HMAIL_MAIL_HOST}
+      HMAIL_WEB_HOST: ${HMAIL_WEB_HOST}
+      # Test hook, see caddy/Caddyfile. Leave unset in a real deployment.
+      HMAIL_CADDY_OPTIONS: ${HMAIL_CADDY_OPTIONS:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [stalwart, webmail]
+    networks:
+      hmail:
+        # The webmail server verifies sessions against the public JMAP URL. This
+        # alias keeps that request inside the Docker network (no NAT hairpin).
+        aliases:
+          - ${HMAIL_MAIL_HOST}
+
+volumes:
+  stalwart-etc:
+  stalwart-data:
+  webmail-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  hmail:

@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""End-to-end check of the Docker Compose stack, as an operator would install it.
+
+Runs the real `./hmail init`, then the same mail checks as the native test plus
+the parts only Docker has: TLS mail ports, Caddy in front of the webmail and the
+mail server, and a stop/start cycle. Written for CI (.github/workflows/ci.yml).
+
+    python3 tests/integration_docker.py [--keep]
+
+It creates and then DELETES a deployment in this checkout (containers, volumes
+and .env), so it refuses to run if .env already exists. Needs Docker with the
+Compose plugin and free ports 25, 80, 443, 465, 587, 993, 4190 and 8080.
+`--keep` leaves the stack running afterwards for inspection.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import imaplib
+import json
+import os
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+DOMAIN, MAIL_HOST, WEB_HOST = "example.org", "mx.example.org", "mail.example.org"
+COMPOSE = ["docker", "compose", "--project-directory", str(ROOT)]
+INSECURE = ssl._create_unverified_context()  # self-signed and internal-CA certificates only
+
+
+def run(*cmd: str, timeout: int = 600) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, stdout=f"{type(e).__name__}: {e}\n")
+
+
+def fetch(scheme: str, host: str, path: str, headers: dict | None = None):
+    """GET from the local Caddy as if `host` resolved to this machine."""
+    raw = socket.create_connection(("127.0.0.1", 443 if scheme == "https" else 80), timeout=15)
+    conn = http.client.HTTPConnection(host, timeout=15)
+    conn.sock = INSECURE.wrap_socket(raw, server_hostname=host) if scheme == "https" else raw
+    try:
+        conn.request("GET", path, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+
+
+def fetch_when_up(scheme: str, host: str, path: str, seconds: float = 120):
+    """Retry while Caddy issues its certificate and the upstream starts."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            status, headers, body = fetch(scheme, host, path)
+            if status not in (502, 503) or time.monotonic() > deadline:
+                return status, headers, body
+        except OSError as e:
+            if time.monotonic() > deadline:
+                return 0, {}, str(e).encode()
+        time.sleep(2)
+
+
+def edge_checks(check, password: str) -> None:
+    status, _, body = fetch_when_up("https", WEB_HOST, "/")
+    check("webmail is served through Caddy", 200 <= status < 400, f"HTTP {status}: {body[:200]!r}")
+
+    auth = "Basic " + base64.b64encode(f"alice@{DOMAIN}:{password}".encode()).decode()
+    status, _, body = fetch("https", MAIL_HOST, "/jmap/session", {"Authorization": auth})
+    session = json.loads(body) if status == 200 else {}
+    check("JMAP session is reachable through Caddy", session.get("username") == f"alice@{DOMAIN}",
+          f"HTTP {status}: {body[:200]!r}")
+    # The browser follows these URLs, so they must be the public HTTPS ones.
+    api = session.get("apiUrl", "")
+    check("JMAP session advertises the public HTTPS URL", api.startswith(f"https://{MAIL_HOST}/"), f"apiUrl={api!r}")
+
+    status, headers, _ = fetch("http", MAIL_HOST, "/")
+    location = headers.get("Location", "")
+    check("plain HTTP redirects to HTTPS", status in (301, 308) and location.startswith(f"https://{MAIL_HOST}"),
+          f"HTTP {status} Location={location!r}")
+    status, _, _ = fetch("http", MAIL_HOST, "/.well-known/acme-challenge/hmail-test")
+    check("ACME challenge path reaches Stalwart instead of redirecting", status not in (301, 302, 307, 308, 502),
+          f"HTTP {status}")
+
+
+def mail_port_checks(check, password: str) -> None:
+    user = f"alice@{DOMAIN}"
+    try:
+        with smtplib.SMTP("127.0.0.1", 25, timeout=15) as s:
+            code, banner = s.ehlo("ci.example.net")
+            check("port 25 answers as the mail host and offers STARTTLS",
+                  code == 250 and MAIL_HOST in banner.decode() and s.has_extn("starttls"), f"{code} {banner!r}")
+    except (OSError, smtplib.SMTPException) as e:
+        check("port 25 answers as the mail host and offers STARTTLS", False, str(e))
+    try:
+        with smtplib.SMTP("127.0.0.1", 587, timeout=15) as s:
+            s.starttls(context=INSECURE)
+            s.login(user, password)
+        check("port 587 accepts a login after STARTTLS", True)
+    except (OSError, smtplib.SMTPException) as e:
+        check("port 587 accepts a login after STARTTLS", False, str(e))
+    try:
+        with smtplib.SMTP_SSL("127.0.0.1", 465, timeout=15, context=INSECURE) as s:
+            s.login(user, password)
+        check("port 465 accepts a login over implicit TLS", True)
+    except (OSError, smtplib.SMTPException) as e:
+        check("port 465 accepts a login over implicit TLS", False, str(e))
+
+
+def container_checks(check) -> None:
+    published = run(*COMPOSE, "port", "stalwart", "8080").stdout.strip()
+    check("management port is published on loopback only", published == "127.0.0.1:8080", published)
+    cid = run(*COMPOSE, "ps", "-q", "stalwart").stdout.strip()
+    env = json.loads(run("docker", "inspect", "-f", "{{json .Config.Env}}", cid).stdout or "[]")
+    left = [e.split("=", 1)[0] for e in env if e.startswith("STALWART_RECOVERY") and e.split("=", 1)[1]]
+    check("no recovery administrator is left in the running container", cid != "" and not left, str(left or "no container"))
+
+
+def main() -> int:
+    keep = "--keep" in sys.argv[1:]
+    if (ROOT / ".env").exists():
+        print("refusing to run: .env exists, so this checkout holds a deployment and the test would delete it")
+        return 2
+    # Have Caddy sign with its own CA instead of asking Let's Encrypt for example.org.
+    os.environ["HMAIL_CADDY_OPTIONS"] = "local_certs"
+
+    from cli.config import Config
+    from cli.runtime import DockerRuntime
+    from tests import checks
+
+    report = checks.Report()
+    check = report.check
+    hmail = [sys.executable, str(ROOT / "hmail")]
+    try:
+        res = run(*hmail, "init", "--runtime", "docker", "--domain", DOMAIN, "--acme-email", "",
+                  "--user", "alice", "--password", checks.PASSWORD, timeout=900)
+        print(res.stdout)
+        check("hmail init succeeds", res.returncode == 0, f"exit code {res.returncode}")
+        if res.returncode == 0:
+            cfg = Config.load(ROOT / ".env")
+            imap = lambda: imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=INSECURE)
+            checks.mail_checks(report, cfg, DockerRuntime(cfg), imap)
+            mail_port_checks(check, checks.PASSWORD)
+            container_checks(check)
+            edge_checks(check, checks.PASSWORD)
+
+            down, up = run(*hmail, "down"), run(*hmail, "up")
+            check("hmail down then up succeeds", down.returncode == 0 and up.returncode == 0, down.stdout + up.stdout)
+            listed = run(*hmail, "user", "list").stdout
+            check("accounts survive a restart", f"alice@{DOMAIN}" in listed and f"bob@{DOMAIN}" in listed, listed)
+            check("mail survives a restart", checks.wait_delivered(imap, 30))
+            container_checks(check)
+    except Exception as e:  # report it as a failed check so the logs below are still printed
+        check("test ran to completion", False, f"{type(e).__name__}: {e}")
+    finally:
+        if report.failed:
+            print("\n--- docker compose ps ---\n" + run(*COMPOSE, "ps", "-a").stdout)
+            print("--- docker compose logs (last 150 lines per service) ---\n"
+                  + run(*COMPOSE, "logs", "--no-color", "--tail", "150").stdout)
+        if not keep:
+            run(*COMPOSE, "down", "--volumes", "--remove-orphans")
+            (ROOT / ".env").unlink(missing_ok=True)
+    return report.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,35 @@
+# Caddy terminates HTTPS for both hostnames and obtains their certificates.
+# Stalwart separately obtains its own certificate for the mail ports
+# (25/465/587/993) over ACME HTTP-01; the plain-HTTP block below forwards those
+# challenges to it.
+#
+# HMAIL_CADDY_OPTIONS is empty in a real deployment (certificates from Let's
+# Encrypt). The Docker integration test sets it to `local_certs` so Caddy signs
+# with its own throwaway CA instead of asking Let's Encrypt for example.org.
+
+{
+	{$HMAIL_CADDY_OPTIONS}
+}
+
+# Webmail
+{$HMAIL_WEB_HOST} {
+	encode zstd gzip
+	reverse_proxy webmail:3000
+}
+
+# Mail server over HTTPS: JMAP, CalDAV/CardDAV, admin UI, client
+# autoconfiguration and the MTA-STS policy.
+{$HMAIL_MAIL_HOST}, autoconfig.{$HMAIL_DOMAIN}, autodiscover.{$HMAIL_DOMAIN}, mta-sts.{$HMAIL_DOMAIN}, ua-auto-config.{$HMAIL_DOMAIN} {
+	reverse_proxy stalwart:8080
+}
+
+# Plain HTTP on the mail hostnames: ACME challenges for Stalwart, everything
+# else redirected to HTTPS.
+http://{$HMAIL_MAIL_HOST}, http://autoconfig.{$HMAIL_DOMAIN}, http://autodiscover.{$HMAIL_DOMAIN}, http://mta-sts.{$HMAIL_DOMAIN}, http://ua-auto-config.{$HMAIL_DOMAIN} {
+	handle /.well-known/acme-challenge/* {
+		reverse_proxy stalwart:8080
+	}
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}
