@@ -9,6 +9,19 @@
 
 {
 	{$HMAIL_CADDY_OPTIONS}
+
+	# Behind a front door (`hmail front`), connections arrive from its end of
+	# the tunnel and start with a PROXY protocol header naming the real client.
+	# Only that address is believed; without a front door, only this container
+	# itself, which never connects.
+	servers {
+		listener_wrappers {
+			proxy_protocol {
+				allow {$HMAIL_FRONT_TRUST:127.0.0.1/32}
+			}
+			tls
+		}
+	}
 }
 
 # Webmail

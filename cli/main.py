@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import ipaddress
+import os
 import sys
 
-from . import accounts, bootstrap, doctor, spam
+from . import accounts, bootstrap, doctor, edge, front, relay, spam
 from .config import Config, new_secret
 from .runtime import RuntimeError_, get_runtime
 from .stalwart import StalwartError
@@ -47,6 +49,18 @@ def cmd_init(args) -> int:
     cfg["HMAIL_ACME_EMAIL"] = acme
     if cfg["HMAIL_RUNTIME"] == "native":
         cfg["HMAIL_MGMT_URL"] = "http://127.0.0.1:18080"
+    elif args.mgmt_port:
+        cfg["HMAIL_MGMT_PORT"] = str(args.mgmt_port)
+        cfg["HMAIL_MGMT_URL"] = f"http://127.0.0.1:{args.mgmt_port}"
+    if args.edge_network:
+        if cfg["HMAIL_RUNTIME"] != "docker":
+            sys.exit("error: --edge-network needs the docker runtime")
+        if not args.edge_container:
+            sys.exit("error: --edge-network also needs --edge-container (the proxy's container name)")
+        cfg["HMAIL_EDGE_NETWORK"], cfg["HMAIL_EDGE_CONTAINER"] = args.edge_network, args.edge_container
+        cfg["HMAIL_EDGE_IMPORT"] = args.edge_import or ""
+        cfg["COMPOSE_FILE"] = edge.COMPOSE_NAME
+        edge.write(cfg)
     user = args.user if args.user is not None else _ask("First mailbox name (before the @, empty to skip)", "")
     if user and not accounts.LOCAL_RE.match(user):
         sys.exit(f"error: {user!r} is not a valid mailbox name")
@@ -91,15 +105,29 @@ def cmd_dns(args) -> int:
     for domain in domains:
         print(f"Create these records at the DNS provider for {domain}:\n")
         print(doctor.format_records(doctor.expected_records(server, domain)) + "\n")
+    door = front.get(cfg)
+    if door:
+        print(f"Also point {cfg['HMAIL_MAIL_HOST']} and {cfg['HMAIL_WEB_HOST']} (A) at the front door, {door['public_ip']},")
+        if door["public_ip6"]:
+            print(f"with an AAAA record for each to {door['public_ip6']} if you want them reachable over IPv6,")
+        print(f"and at its provider set the reverse DNS (PTR) of {door['public_ip']} to {cfg['HMAIL_MAIL_HOST']}.")
+        return 0
     print(f"Also point {cfg['HMAIL_MAIL_HOST']} and {cfg['HMAIL_WEB_HOST']} (A/AAAA) at this server,")
-    print(f"and set the server IP's reverse DNS (PTR) to {cfg['HMAIL_MAIL_HOST']}.")
+    via = relay.get(server)
+    if via:
+        print(f"\nOutgoing mail goes through the relay {via['host']}, so no reverse DNS is needed. Instead,")
+        print("extend each domain's SPF record with the entry the relay's operator documents, for example")
+        print("`v=spf1 mx include:<their SPF name> -all`, or mail sent through it fails SPF.")
+    else:
+        print(f"and set the server IP's reverse DNS (PTR) to {cfg['HMAIL_MAIL_HOST']}.")
     return 0
 
 
 def cmd_doctor(args) -> int:
     cfg = _initialised()
     server = bootstrap.admin_client(cfg)
-    checks = doctor.run(cfg, server, domains=_domains(cfg, server), probe_domain=args.probe_domain)
+    checks = doctor.run(cfg, server, domains=_domains(cfg, server), probe_domain=args.probe_domain,
+                        via=relay.get(server), door=front.get(cfg))
     print(doctor.render(checks))
     return 1 if any(c.status == doctor.FAIL for c in checks) else 0
 
@@ -182,7 +210,20 @@ def _sync_edge(cfg: Config, server) -> None:
     if cfg.get("HMAIL_EDGE_HOSTS") != hosts:
         cfg["HMAIL_EDGE_HOSTS"] = hosts
         cfg.save()
+        if edge.enabled(cfg):
+            edge.write(cfg)
         get_runtime(cfg).refresh_edge()
+        door = front.get(cfg)
+        if door and door["web"] == front.WEB_CADDY:
+            print(f"The Caddy on the front door ({door['public_ip']}) serves these names. Make its list in\n"
+                  f"/etc/caddy/hmail-front.caddy read as follows, then `systemctl reload caddy` there:\n"
+                  f"  {', '.join(_web_hosts(cfg))}\n")
+
+
+def _web_hosts(cfg: Config) -> list[str]:
+    """Every hostname served over HTTPS."""
+    extra = [h.strip() for h in (cfg.get("HMAIL_EDGE_HOSTS") or "").split(",") if h.strip()]
+    return [cfg["HMAIL_MAIL_HOST"], cfg["HMAIL_WEB_HOST"]] + extra
 
 
 def cmd_domain_add(args) -> int:
@@ -240,6 +281,142 @@ def cmd_spam_set(args) -> int:
     return 0
 
 
+def _front_steps(cfg: Config, state: dict) -> str:
+    conf, script = front.DIR / front.HOME_CONF, front.DIR / front.VPS_SCRIPT
+    unit = f"wg-quick@{front.INTERFACE}"
+    return (f"To bring it up:\n"
+            f"  1. Copy {script} to the VPS and run it there as root:\n"
+            f"       scp {script} root@{state['endpoint'].rsplit(':', 1)[0]}:  &&  ssh root@... bash {front.VPS_SCRIPT}\n"
+            f"     It contains the VPS's private key; delete it there afterwards.\n"
+            f"  2. On this server, as root (needs the wireguard-tools package):\n"
+            f"       install -m 600 {conf} /etc/wireguard/ && systemctl enable --now {unit}\n"
+            f"  3. `hmail dns` for the records to change, then `hmail doctor`.")
+
+
+def cmd_front_show(args) -> int:
+    cfg = _initialised()
+    state = front.get(cfg)
+    print(front.describe(state))
+    if state:
+        print("\n" + _front_steps(cfg, state))
+    return 0
+
+
+def cmd_front_setup(args) -> int:
+    cfg = _initialised()
+    if cfg["HMAIL_RUNTIME"] != "docker":
+        sys.exit("error: a front door needs the docker runtime")
+    if front.get(cfg) and not args.force:
+        sys.exit("error: a front door is already set up; --force replaces it with new keys, "
+                 "after which both ends must be installed again")
+    try:
+        public_ip = ipaddress.ip_address(args.public_ip)
+    except ValueError:
+        sys.exit(f"error: {args.public_ip!r} is not an IP address")
+    if public_ip.version != 4 or not public_ip.is_global:
+        sys.exit(f"error: {public_ip} is not a public IPv4 address")
+    front.addresses(args.tunnel_net)
+    public_ip6 = None
+    if args.public_ip6:
+        try:
+            public_ip6 = ipaddress.IPv6Address(args.public_ip6)
+        except ValueError:
+            sys.exit(f"error: {args.public_ip6!r} is not an IPv6 address")
+        if not public_ip6.is_global:
+            sys.exit(f"error: {public_ip6} is not a public IPv6 address")
+    own_caddy = args.web == front.WEB_CADDY
+    if own_caddy and not edge.enabled(cfg):
+        sys.exit("error: --web caddy is only supported for installs behind an existing proxy "
+                 "(`hmail init --edge-network`)")
+    if own_caddy and args.web_proxy_protocol == "on":
+        sys.exit("error: --web-proxy-protocol does not apply with --web caddy; "
+                 "the front door's Caddy passes addresses in X-Forwarded-For")
+    # h-mail's own Caddy is told to expect the PROXY header; someone else's proxy is not.
+    web_proxy = (args.web_proxy_protocol == "on") if args.web_proxy_protocol else not edge.enabled(cfg)
+    vps, _, _ = front.addresses(args.tunnel_net)
+    endpoint = _host(args.endpoint, "hostname") if args.endpoint else str(public_ip)
+    front.write_files(cfg, public_ip=str(public_ip), endpoint=endpoint, port=args.port,
+                      tunnel_net=args.tunnel_net, web_proxy=web_proxy, web=args.web, hosts=_web_hosts(cfg),
+                      public_ip6=str(public_ip6) if public_ip6 else None)
+    cfg.update(HMAIL_FRONT_IP=str(public_ip), HMAIL_FRONT_ENDPOINT=f"{endpoint}:{args.port}",
+               HMAIL_FRONT_NET=args.tunnel_net, HMAIL_FRONT_WEB=args.web)
+    cfg.pop("HMAIL_FRONT_IP6", None)
+    if public_ip6:
+        cfg["HMAIL_FRONT_IP6"] = str(public_ip6)
+    # Read by Caddy (compose.yaml) and by the generated files' description.
+    cfg["HMAIL_FRONT_TRUST"] = f"{vps}/32" if web_proxy else "127.0.0.1/32"
+    cfg.save()
+    if edge.enabled(cfg):
+        edge.write(cfg)
+    server = bootstrap.admin_client(cfg)
+    front.trust(server, f"{vps}/32")
+    front.exempt(server, vps)
+    print("Restarting the stack so the mail ports accept the front door ...")
+    get_runtime(cfg).up()
+    server.wait_ready(120)
+    state = front.get(cfg)
+    print("\n" + front.describe(state) + "\n\n" + _front_steps(cfg, state))
+    if own_caddy:
+        print(f"\nFor your proxy ({cfg['HMAIL_EDGE_CONTAINER']}) to see visitors' real addresses, have it trust "
+              f"X-Forwarded-For from {vps} only (Caddy: `trusted_proxies static {vps}/32`).")
+    if web_proxy and edge.enabled(cfg):
+        print(f"\nYour HTTPS proxy ({cfg['HMAIL_EDGE_CONTAINER']}) must accept the PROXY protocol from {vps}; "
+              "until it does, HTTPS through the front door fails.")
+    return 0
+
+
+def cmd_front_off(args) -> int:
+    cfg = _initialised()
+    if not front.get(cfg):
+        print(front.describe(None))
+        return 0
+    for key in ("HMAIL_FRONT_IP", "HMAIL_FRONT_IP6", "HMAIL_FRONT_ENDPOINT", "HMAIL_FRONT_NET", "HMAIL_FRONT_TRUST",
+                "HMAIL_FRONT_WEB"):
+        cfg.pop(key, None)
+    cfg.save()
+    if edge.enabled(cfg):
+        edge.write(cfg)
+    server = bootstrap.admin_client(cfg)
+    front.trust(server, None)
+    front.exempt(server, None)
+    get_runtime(cfg).up()
+    server.wait_ready(120)
+    print(front.describe(None))
+    print(f"\nNow stop the tunnel on this server (as root):\n"
+          f"  systemctl disable --now wg-quick@{front.INTERFACE} && rm /etc/wireguard/{front.HOME_CONF}\n"
+          f"and on the VPS run `bash {front.VPS_SCRIPT} --remove`. Then point DNS back at this server.")
+    return 0
+
+
+def cmd_relay_show(args) -> int:
+    print(relay.describe(relay.get(bootstrap.admin_client(_initialised()))))
+    return 0
+
+
+def cmd_relay_set(args) -> int:
+    server = bootstrap.admin_client(_initialised())
+    password = args.password or os.environ.get("HMAIL_RELAY_PASSWORD")
+    if args.user and not password:
+        if not sys.stdin.isatty():
+            sys.exit("error: pass the relay password with --password or in HMAIL_RELAY_PASSWORD")
+        password = getpass.getpass(f"Password for {args.user} at {args.host}: ")
+    state = relay.configure(server, _host(args.host, "relay hostname"), port=args.port, user=args.user,
+                            password=password if args.user else None,
+                            implicit_tls=True if args.implicit_tls else None,
+                            allow_invalid_cert=args.allow_invalid_cert)
+    print(relay.describe(state))
+    check = doctor.check_relay(state)
+    print(f"\n[{check.status:^4}] {check.title}" + (f"\n         {check.detail}" if check.detail else ""))
+    return 0
+
+
+def cmd_relay_off(args) -> int:
+    server = bootstrap.admin_client(_initialised())
+    relay.disable(server)
+    print(relay.describe(None))
+    return 0
+
+
 def _score(value: str) -> float:
     try:
         score = float(value)
@@ -273,6 +450,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--user", help="name of the first mailbox; empty string skips")
     s.add_argument("--password", help="password for the first mailbox (generated if omitted)")
     s.add_argument("--runtime", choices=["docker", "native"], help="native is for development only")
+    s.add_argument("--mgmt-port", type=int, metavar="PORT",
+                   help="loopback port for the management API (default 8080)")
+    s.add_argument("--edge-network", metavar="NETWORK",
+                   help="do not start Caddy; use the caddy-docker-proxy on this Docker network instead")
+    s.add_argument("--edge-container", metavar="NAME", help="container name of that proxy")
+    s.add_argument("--edge-import", metavar="SNIPPET",
+                   help="Caddyfile snippet of that proxy to import into h-mail's sites")
     s.add_argument("--spam-reject", type=_score, metavar="SCORE",
                    help="refuse mail scoring this high during SMTP (default: accept it and file it in Spam)")
     s.set_defaults(fn=cmd_init)
@@ -297,6 +481,44 @@ def build_parser() -> argparse.ArgumentParser:
                    help="refuse mail scoring this high during SMTP; `off` accepts everything")
     a.add_argument("--junk", type=_score, metavar="SCORE", help="file mail scoring this high in Spam (default 5)")
     a.set_defaults(fn=cmd_spam_set)
+
+    s = sub.add_parser("front", help="use a remote server's static address for mail, over a WireGuard tunnel")
+    s.set_defaults(fn=cmd_front_show)
+    fsub = s.add_subparsers(dest="front_cmd")
+    fsub.add_parser("show", help="show the front door and how to bring it up").set_defaults(fn=cmd_front_show)
+    a = fsub.add_parser("setup", help="write the tunnel configuration and the setup script for the VPS")
+    a.add_argument("--public-ip", required=True, help="the VPS's public IPv4 address")
+    a.add_argument("--public-ip6", metavar="ADDRESS",
+                   help="also accept incoming connections on this IPv6 address of the VPS (outgoing mail stays IPv4)")
+    a.add_argument("--endpoint", metavar="HOST", help="name or address this server reaches the VPS at (default: the public IP)")
+    a.add_argument("--port", type=int, default=51820, help="WireGuard UDP port on the VPS (default 51820)")
+    a.add_argument("--tunnel-net", default="10.99.25.0/30", metavar="CIDR",
+                   help="private network used inside the tunnel (default 10.99.25.0/30)")
+    a.add_argument("--web", choices=[front.WEB_TUNNEL, front.WEB_CADDY], default=front.WEB_TUNNEL,
+                   help="ports 80/443 on the VPS: `tunnel` passes them through like the mail ports (default); "
+                        "`caddy` leaves them with the Caddy already running there, which is given h-mail's "
+                        "hostnames and forwards them down the tunnel")
+    a.add_argument("--web-proxy-protocol", choices=["on", "off"],
+                   help="announce visitors' real addresses on ports 80/443 too "
+                        "(default: on with h-mail's own Caddy, off behind another proxy)")
+    a.add_argument("--force", action="store_true", help="replace an existing front door with new keys")
+    a.set_defaults(fn=cmd_front_setup)
+    fsub.add_parser("off", help="stop using the front door").set_defaults(fn=cmd_front_off)
+
+    s = sub.add_parser("relay", help="send outgoing mail through another mail server")
+    s.set_defaults(fn=cmd_relay_show)
+    rsub = s.add_subparsers(dest="relay_cmd")
+    rsub.add_parser("show", help="show whether a relay is in use").set_defaults(fn=cmd_relay_show)
+    a = rsub.add_parser("set", help="send all outgoing mail through this server")
+    a.add_argument("host", help="the relay's hostname, for example smtp.provider.example")
+    a.add_argument("--port", type=int, default=587, help="default 587 (STARTTLS); 465 uses implicit TLS")
+    a.add_argument("--user", help="login name at the relay")
+    a.add_argument("--password", help="its password (default: HMAIL_RELAY_PASSWORD, or asked for)")
+    a.add_argument("--implicit-tls", action="store_true", help="TLS from the first byte on a port other than 465")
+    a.add_argument("--allow-invalid-cert", action="store_true",
+                   help="do not verify the relay's certificate (private relays only)")
+    a.set_defaults(fn=cmd_relay_set)
+    rsub.add_parser("off", help="deliver directly again").set_defaults(fn=cmd_relay_off)
 
     s = sub.add_parser("user", help="manage mailboxes and their extra addresses")
     usub = s.add_subparsers(dest="user_cmd", required=True)

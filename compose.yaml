@@ -13,6 +13,9 @@ services:
       # duration of setup only; a recovery admin left set is a standing backdoor.
       STALWART_RECOVERY_MODE: ${HMAIL_RECOVERY_MODE:-}
       STALWART_RECOVERY_ADMIN: ${HMAIL_RECOVERY_ADMIN:-}
+      # Set to true for one start after a Stalwart upgrade: adds the permissions
+      # the new version introduced to the default roles. Empty otherwise.
+      STALWART_UPDATE_ROLE_PERMISSIONS: ${HMAIL_UPDATE_ROLES:-}
     ports:
       - "25:25"       # SMTP (server to server)
       - "465:465"     # submission, implicit TLS
@@ -20,7 +23,7 @@ services:
       - "993:993"     # IMAP, implicit TLS
       - "4190:4190"   # ManageSieve
       # Management API for the `hmail` CLI; loopback only.
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${HMAIL_MGMT_PORT:-8080}:8080"
     volumes:
       - stalwart-etc:/etc/stalwart
       - stalwart-data:/var/lib/stalwart
@@ -82,6 +85,8 @@ services:
       HMAIL_EDGE_HOSTS: ${HMAIL_EDGE_HOSTS:?run `hmail init` first}
       HMAIL_MAIL_HOST: ${HMAIL_MAIL_HOST}
       HMAIL_WEB_HOST: ${HMAIL_WEB_HOST}
+      # Set by `hmail front setup`: who may announce clients' real addresses.
+      HMAIL_FRONT_TRUST: ${HMAIL_FRONT_TRUST:-127.0.0.1/32}
       # Test hook, see caddy/Caddyfile. Leave unset in a real deployment.
       HMAIL_CADDY_OPTIONS: ${HMAIL_CADDY_OPTIONS:-}
     ports:

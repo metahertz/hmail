@@ -188,7 +188,7 @@ def snooze_checks(report: Report, cfg) -> None:
 
 GTUBE = "XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X"
 _HEADERS = ["header:X-Hmail-Test:asText", "header:Authentication-Results:asText", "header:X-Spam-Result:asText",
-            "header:DKIM-Signature:asText:all"]
+            "header:DKIM-Signature:asText:all", "header:Received:asRaw:all"]
 
 
 def smtp_deliver(port: int, token: str, sender: str, subject: str, to: str = "alice@example.org") -> int:
@@ -231,7 +231,8 @@ def find_delivered(cfg, token: str, seconds: float = 20) -> dict | None:
             if (message.get(_HEADERS[0]) or "").strip() == token and folder != "sent":
                 return {"folder": folder,
                         "auth": message.get(_HEADERS[1]) or "", "spam": message.get(_HEADERS[2]) or "",
-                        "dkim": " ".join(message.get(_HEADERS[3]) or [])}
+                        "dkim": " ".join(message.get(_HEADERS[3]) or []),
+                        "received": " ".join(message.get(_HEADERS[4]) or [])}
         time.sleep(1)
     return None
 
@@ -491,3 +492,309 @@ def submission_checks(report: Report, cfg, runtime) -> None:
     check("a calendar reminder to oneself is allowed", code == 250, f"SMTP {code}")
     code = smtp_submit(runtime, alice, "calendar-notification@example.org", bob)
     check("the reminder address cannot be used towards others", code == 550, f"SMTP {code}")
+
+
+class FakeRelay:
+    """A stand-in for a provider's relay: SMTP with a self-signed certificate,
+    requiring a login. Records what it is handed.
+
+    `mode` is "implicit" (TLS from the first byte), "starttls", or "plain"
+    (no encryption on offer, which h-mail must refuse to use).
+    """
+
+    USER, SECRET = "relay-user", "relay-secret-1"
+
+    def __init__(self, workdir, mode: str = "implicit"):
+        self.mode = mode
+        self.plain_commands: list[str] = []
+        import socket
+        import subprocess
+        import threading
+        cert, key = f"{workdir}/relay-cert.pem", f"{workdir}/relay-key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                        "-subj", "/CN=localhost", "-keyout", key, "-out", cert],
+                       check=True, capture_output=True)
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(cert, key)
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.messages: list[dict] = []
+        self.bad_logins = 0
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def close(self):
+        self.sock.close()
+
+    def _serve(self):
+        import threading
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+
+    def _session(self, raw):
+        import base64
+        try:
+            conn = self.tls.wrap_socket(raw, server_side=True) if self.mode == "implicit" else raw
+            encrypted = self.mode == "implicit"
+            f = conn.makefile("rwb")
+
+            def say(line):
+                f.write(line.encode() + b"\r\n")
+                f.flush()
+
+            say("220 relay.test ESMTP")
+            authed, msg = None, {}
+            while True:
+                line = f.readline().decode("utf-8", "replace").strip()
+                verb = line.upper()
+                if not line or verb.startswith("QUIT"):
+                    say("221 bye")
+                    return
+                if not encrypted:
+                    self.plain_commands.append(verb.split()[0])
+                if verb.startswith(("EHLO", "HELO")):
+                    offer_tls = self.mode == "starttls" and not encrypted
+                    say("250-relay.test\r\n" + ("250-STARTTLS\r\n" if offer_tls else "") + "250 AUTH PLAIN")
+                elif verb == "STARTTLS" and self.mode == "starttls" and not encrypted:
+                    say("220 go ahead")
+                    conn = self.tls.wrap_socket(raw, server_side=True)
+                    f = conn.makefile("rwb")
+                    encrypted = True
+                elif verb.startswith("AUTH PLAIN"):
+                    blob = line[10:].strip()
+                    if not blob:
+                        say("334 ")
+                        blob = f.readline().decode().strip()
+                    parts = base64.b64decode(blob).split(b"\0")
+                    if parts[-2:] == [self.USER.encode(), self.SECRET.encode()]:
+                        authed = self.USER
+                        say("235 ok")
+                    else:
+                        self.bad_logins += 1
+                        say("535 5.7.8 bad credentials")
+                elif authed is None:
+                    say("530 5.7.0 authentication required")
+                elif verb.startswith("MAIL FROM:"):
+                    msg = {"login": authed, "from": line[10:].split()[0].strip("<>"), "to": []}
+                    say("250 ok")
+                elif verb.startswith("RCPT TO:"):
+                    msg["to"].append(line[8:].split()[0].strip("<>"))
+                    say("250 ok")
+                elif verb == "DATA":
+                    say("354 go")
+                    body = b""
+                    while not body.endswith(b"\r\n.\r\n"):
+                        chunk = f.readline()
+                        if not chunk:
+                            return
+                        body += chunk
+                    msg["data"] = body.decode("utf-8", "replace")
+                    self.messages.append(msg)
+                    say("250 queued")
+                elif verb.startswith(("RSET", "NOOP")):
+                    say("250 ok")
+                else:
+                    say("502 not implemented")
+        except (OSError, ValueError):
+            pass
+
+    def wait(self, count: int, seconds: float = 30) -> bool:
+        deadline = time.time() + seconds
+        while time.time() < deadline and len(self.messages) < count:
+            time.sleep(0.3)
+        return len(self.messages) >= count
+
+
+def relay_checks(report: Report, cfg, runtime, workdir) -> None:
+    """Outgoing mail through a relay: routing, login, encryption, and switching back.
+
+    Native runtime only: the fake relay listens on this machine's loopback.
+    """
+    from cli import relay
+
+    check = report.check
+    admin = bootstrap.admin_client(cfg)
+    direct = admin.get_singleton("MtaOutboundStrategy")
+    check("mail is delivered directly by default", relay.get(admin) is None)
+
+    fake = FakeRelay(workdir)
+    try:
+        state = relay.configure(admin, "localhost", port=fake.port, user=fake.USER, password=fake.SECRET,
+                                implicit_tls=True, allow_invalid_cert=True)
+        check("the relay is reported once configured",
+              bool(state) and state["host"] == "localhost" and state["port"] == fake.port and state["user"] == fake.USER,
+              str(state))
+        code = smtp_submit(runtime, "alice@example.org", "alice@example.org", "someone@relay-test.example")
+        got = fake.messages[0] if code == 250 and fake.wait(1) else None
+        check("mail for another domain is handed to the relay, logged in",
+              bool(got) and got["login"] == fake.USER and got["to"] == ["someone@relay-test.example"]
+              and got["from"] == "alice@example.org", f"SMTP {code}, {got and {k: got[k] for k in ('login', 'from', 'to')}}")
+        check("relayed mail is DKIM-signed by this server",
+              bool(got) and "dkim-signature:" in got["data"].lower() and "d=example.org" in got["data"])
+
+        token = f"relay-local-{int(time.time())}"
+        sent = send_as(cfg, "alice@example.org", token)
+        found = find_delivered(cfg, token) if sent else None
+        check("mail between local mailboxes does not go through the relay",
+              bool(found) and len(fake.messages) == 1, f"sent {sent}, delivered {found}, relay saw {len(fake.messages)}")
+
+        relay.configure(admin, "localhost", port=fake.port, user=fake.USER, password="wrong-password",
+                        implicit_tls=True, allow_invalid_cert=True)
+        smtp_submit(runtime, "alice@example.org", "alice@example.org", "other@relay-test.example")
+        deadline = time.time() + 30
+        while time.time() < deadline and not fake.bad_logins:
+            time.sleep(0.3)
+        check("a relay that refuses the login gets no mail", fake.bad_logins > 0 and len(fake.messages) == 1,
+              f"bad logins {fake.bad_logins}, messages {len(fake.messages)}")
+        check("changing the relay updates it in place",
+              sum(r.get("name") == relay.NAME for r in admin.get("MtaRoute")) == 1)
+
+        starttls = FakeRelay(workdir, "starttls")
+        try:
+            relay.configure(admin, "localhost", port=starttls.port, user=fake.USER, password=fake.SECRET,
+                            allow_invalid_cert=True)
+            smtp_submit(runtime, "alice@example.org", "alice@example.org", "third@relay-test.example")
+            check("a relay on a STARTTLS port gets its mail, and the login only after encryption",
+                  starttls.wait(1) and "AUTH" not in starttls.plain_commands
+                  and "MAIL" not in starttls.plain_commands, f"before TLS: {starttls.plain_commands}")
+        finally:
+            starttls.close()
+
+        plain = FakeRelay(workdir, "plain")
+        try:
+            relay.configure(admin, "localhost", port=plain.port, user=fake.USER, password=fake.SECRET,
+                            allow_invalid_cert=True)
+            smtp_submit(runtime, "alice@example.org", "alice@example.org", "fourth@relay-test.example")
+            deadline = time.time() + 30
+            while time.time() < deadline and "EHLO" not in plain.plain_commands:
+                time.sleep(0.3)
+            time.sleep(3)
+            check("a relay without encryption is sent neither the password nor any mail",
+                  "EHLO" in plain.plain_commands and not plain.messages
+                  and not {"AUTH", "MAIL"} & set(plain.plain_commands), f"commands seen: {plain.plain_commands}")
+        finally:
+            plain.close()
+
+        relay.disable(admin)
+        after = admin.get_singleton("MtaOutboundStrategy")
+        check("turning the relay off restores direct delivery",
+              relay.get(admin) is None and (after["route"], after["tls"]) == (direct["route"], direct["tls"])
+              and not any(r.get("name") == relay.NAME for r in admin.get("MtaRoute") + admin.get("MtaTlsStrategy")),
+              f"route {after['route']}, tls {after['tls']}")
+    finally:
+        fake.close()
+        if relay.get(admin):
+            relay.disable(admin)
+
+
+def proxied_deliver(port: int, token: str, *, source: str, header: bytes = b"", login: str | None = None) -> int:
+    """Deliver a message from the local address `source`, optionally opening
+    the connection with a PROXY protocol `header`, optionally logged in as a
+    mail client. Returns the SMTP reply code, 0 if cut off."""
+    import socket
+
+    class Client(smtplib.SMTP):
+        def _get_socket(self, host, port, timeout):
+            sock = socket.create_connection((host, port), timeout, (source, 0))
+            sock.sendall(header)
+            return sock
+
+    sender = login or "sender@example.net"
+    message = (f"From: {sender}\r\nTo: alice@example.org\r\nSubject: via the front door\r\n"
+               f"Date: {email.utils.formatdate()}\r\nMessage-ID: <{token}@mail.example.net>\r\n"
+               f"X-Hmail-Test: {token}\r\n\r\nintegration test\r\n")
+    try:
+        with Client("127.0.0.1", port, timeout=15) as smtp:
+            smtp.ehlo("mail.example.net")
+            if login:
+                smtp.login(login, PASSWORD)
+            smtp.sendmail(sender, ["alice@example.org"], message)
+        return 250
+    except smtplib.SMTPResponseException as e:
+        return e.smtp_code
+    except (smtplib.SMTPException, OSError):
+        return 0
+    finally:
+        time.sleep(0.4)
+
+
+def proxy_v2(client: str, client_port: int, server: str, server_port: int) -> bytes:
+    """A PROXY protocol v2 header for a TCP/IPv4 connection."""
+    import socket
+    import struct
+    return (b"\r\n\r\n\x00\r\nQUIT\n" + bytes([0x21, 0x11]) + struct.pack("!H", 12)
+            + socket.inet_aton(client) + socket.inet_aton(server) + struct.pack("!HH", client_port, server_port))
+
+
+def front_checks(report: Report, cfg, runtime, workdir) -> None:
+    """The mail server's half of the front door: PROXY protocol from one trusted address.
+
+    Loopback stands in for the tunnel: 127.0.0.1 plays the VPS's end. The
+    WireGuard tunnel and routing themselves cannot be exercised here.
+    """
+    import shutil
+    import subprocess
+    from cli import front
+
+    check = report.check
+    admin = bootstrap.admin_client(cfg)
+    port, run = runtime.SMTP_PORT, int(time.time())
+
+    def restart():
+        runtime.up()
+        admin.wait_ready(60)
+        time.sleep(1)
+
+    listeners = front.trust(admin, "127.0.0.1/32")
+    check("the mail listeners, and not the HTTP one, are put behind the front door",
+          "smtp" in listeners and "http" not in listeners and len(listeners) >= 2, str(listeners))
+    restart()
+    try:
+        code = proxied_deliver(port, f"front-{run}", source="127.0.0.1",
+                               header=proxy_v2("203.0.113.7", 40000, "198.51.100.25", port))
+        got = find_delivered(cfg, f"front-{run}") if code == 250 else None
+        check("mail from the front door is attributed to the real sender address",
+              bool(got) and "203.0.113.7" in got["received"], f"SMTP {code}, {got and got['received'][:200]}")
+
+        code = proxied_deliver(port, f"front-forged-{run}", source="127.0.0.2",
+                               header=proxy_v2("203.0.113.9", 40000, "198.51.100.25", port))
+        check("a PROXY header from anywhere else is not believed", code != 250, f"SMTP {code}")
+
+        if shutil.which("haproxy"):
+            # Through the submission port, logged in: Stalwart tells incoming
+            # from submitted mail by the port the client connected to, which
+            # the PROXY header reports as HAProxy's, and that differs here only
+            # because both run on one machine.
+            port = runtime.SUBMISSION_PORT
+            text = front.haproxy_cfg("127.0.0.1", "127.0.0.1", web_proxy=False, ports={port + 1: port})
+            text = "\n".join(line for line in text.splitlines() if line.strip() not in ("user haproxy", "group haproxy"))
+            conf = f"{workdir}/haproxy.cfg"
+            with open(conf, "w") as f:
+                f.write(text + "\n")
+            proxy = subprocess.Popen(["haproxy", "-f", conf], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                time.sleep(1)
+                code = proxied_deliver(port + 1, f"front-haproxy-{run}", source="127.0.0.3", login="alice@example.org")
+                got = find_delivered(cfg, f"front-haproxy-{run}") if code == 250 else None
+                # Submitted mail gets no Received header naming the client, so
+                # read the address Stalwart saw from its log.
+                time.sleep(1)
+                seen = any("remoteIp = 127.0.0.3" in f.read_text(errors="replace")
+                           for f in (runtime.dir / "logs").iterdir() if f.is_file())
+                check("HAProxy with the generated configuration passes mail on with the client's address",
+                      bool(got) and seen, f"SMTP {code}, delivered {bool(got)}, address logged {seen}, "
+                                          f"haproxy exit {proxy.poll()}")
+            finally:
+                proxy.terminate()
+                if proxy.wait(10) not in (0, -15, 143):
+                    print("haproxy:", proxy.stderr.read().decode(errors="replace")[:500])
+        else:
+            print("[skip] haproxy is not installed; the generated HAProxy configuration was not run")
+    finally:
+        front.trust(admin, None)
+        restart()
+    code = smtp_deliver(runtime.SMTP_PORT, f"front-off-{run}", "sender@example.net", "direct again")
+    check("without a front door, mail is accepted directly again", code == 250, f"SMTP {code}")

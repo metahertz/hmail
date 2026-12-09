@@ -69,6 +69,8 @@ def main() -> int:
         checks.spam_checks(report, cfg, runtime)
         checks.account_checks(report, cfg, runtime)
         checks.submission_checks(report, cfg, runtime)
+        checks.relay_checks(report, cfg, runtime, work)
+        checks.front_checks(report, cfg, runtime, work)
     finally:
         runtime.down()
         shutil.rmtree(work, ignore_errors=True)

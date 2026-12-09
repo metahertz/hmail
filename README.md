@@ -43,7 +43,7 @@ Then:
 ```
 
 Other commands: `hmail up`, `hmail down`, `hmail user`, `hmail domain`,
-`hmail directory`, `hmail spam`.
+`hmail directory`, `hmail spam`, `hmail relay`, `hmail front`.
 
 `.env` holds every generated secret, including the administrator password and
 the worker account's password, which can open any mailbox. Keep it private and
@@ -118,6 +118,111 @@ gets a bounce instead. The reject score must be higher than the Spam score.
 Blocklists such as Spamhaus refuse queries that reach them through large public
 DNS resolvers. If the server's resolver is one of those, these lists silently
 contribute nothing; run a local resolver on the host for full effect.
+
+## Sending through a relay
+
+Delivering mail directly needs a static IP address whose reverse DNS is the
+mail hostname. On a home or office connection, or wherever outbound port 25 is
+blocked, hand outgoing mail to a relay (a provider's authenticated SMTP server)
+instead:
+
+```sh
+./hmail relay set smtp.provider.example --user apikey    # asks for the password
+./hmail relay                                            # show the setting
+./hmail relay off                                        # deliver directly again
+```
+
+The port defaults to 587 with STARTTLS; `--port 465` uses implicit TLS. The
+connection to the relay is always encrypted and its certificate verified, and
+mail waits in the queue rather than going out unencrypted. For scripts, the
+password can come from `--password` or the `HMAIL_RELAY_PASSWORD` variable. It
+is stored in Stalwart's settings, not in `.env`.
+
+Only mail for other domains takes the relay; incoming mail and mail between
+mailboxes on this server are unaffected. Messages are still DKIM-signed here.
+Add the relay's SPF entry to every hosted domain's SPF record (for example
+`v=spf1 mx include:<the relay's SPF name> -all`); `hmail doctor` then checks
+that, and that the relay is reachable, instead of reverse DNS, port 25 and
+blocklists. The relay's operator can read the mail that passes through it.
+
+## A front door on a remote server
+
+If the mail server's own connection has no usable public address (dynamic, no
+reverse DNS, port 25 blocked), a small VPS can lend it one. The VPS runs no
+mail software and stores no mail: a point-to-point WireGuard tunnel joins the
+two machines, HAProxy on the VPS passes ports 25, 465, 587, 993, 80 and 443
+down it, and the mail server sends its outgoing port-25 traffic back up it, so
+mail leaves from the VPS's address. TLS still ends on the mail server.
+
+The VPS needs a static IPv4 address, reverse DNS you can set, outbound port 25
+open, and Debian or Ubuntu. On the mail server:
+
+```sh
+./hmail front setup --public-ip 203.0.113.5
+```
+
+This restarts the stack, creates new keys and writes two files into `front/`:
+
+1. `hmail-front-setup.sh`: copy it to the VPS and run it there as root. It
+   installs WireGuard and HAProxy and starts both. It holds the VPS's private
+   key, so delete it there afterwards. `--remove` undoes it.
+2. `hmailfront.conf`: this server's end of the tunnel. As root, with the
+   `wireguard-tools` package installed:
+   `install -m 600 front/hmailfront.conf /etc/wireguard/ && systemctl enable --now wg-quick@hmailfront`
+
+Then point the mail and webmail hostnames at the VPS address and set its
+reverse DNS to the mail hostname (`hmail dns` says exactly what), and run
+`hmail doctor`. `hmail front` shows the setup and these steps again;
+`hmail front off` reverses it.
+
+How it behaves:
+
+- Incoming connections carry the sender's real address (PROXY protocol), which
+  the mail ports accept only from the VPS's end of the tunnel. SPF, reverse DNS
+  and blocklist checks keep working.
+- Only connections to port 25 on public addresses take the tunnel; everything
+  else on the mail server's machine, from any container, keeps its normal
+  route. The VPS forwards nothing else for it.
+- If the tunnel is up but the VPS is unreachable, outgoing mail waits in the
+  queue. If the tunnel's interface is stopped on the mail server, port 25
+  falls back to the machine's own address, so stop it only on purpose.
+- If the mail server is offline, the VPS refuses connections and sending
+  servers retry, normally for several days.
+- The tunnel and outgoing mail are IPv4 only. With `--public-ip6 <address>` the
+  VPS also accepts incoming connections on that IPv6 address and passes them
+  down the same tunnel, so the mail hostname can have an AAAA record.
+- If ports 80 and 443 on the VPS already belong to a Caddy of its own, add
+  `--web caddy` (and `--port` if 51820 is taken too). HAProxy then passes the
+  mail ports only, and the setup script gives that Caddy h-mail's hostnames to
+  serve and forward down the tunnel. HTTPS is then decrypted on the VPS, which
+  also obtains those certificates; mail connections are still encrypted end to
+  end. This mode needs an install behind an existing proxy (next section),
+  which should trust `X-Forwarded-For` from the VPS's tunnel address only.
+- With h-mail's own Caddy, web visitors' real addresses are passed on too.
+  Behind another proxy (next section) they are not, unless that proxy is set
+  to accept the PROXY protocol from the tunnel and you pass
+  `--web-proxy-protocol on`; until then it sees every visitor arriving
+  through the front door as the VPS's tunnel address, which matters if it
+  rate-limits or bans by address.
+
+With a front door there is no need for a relay.
+
+## Behind an existing reverse proxy
+
+If ports 80 and 443 already belong to a
+[caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy) on the
+server, h-mail can use it instead of starting its own Caddy:
+
+```sh
+./hmail init --edge-network <its Docker network> --edge-container <its container name> \
+    [--edge-import <snippet>] [--mgmt-port 8480]
+```
+
+This writes `compose.edge.yaml`, which attaches Stalwart and the webmail to
+that network with the labels the proxy routes by; `--edge-import` names a
+Caddyfile snippet of the proxy to apply to h-mail's sites. The proxy obtains
+the HTTPS certificates. Other containers on that network can reach Stalwart's
+HTTP port directly, so share it only with containers you trust.
 
 ## Snooze
 

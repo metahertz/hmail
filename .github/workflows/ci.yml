@@ -52,7 +52,18 @@ jobs:
         with:
           path: .dev/native/bin
           key: stalwart-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/config.py') }}
+      # HAProxy lets the test run the front door's generated proxy configuration.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q haproxy
       - run: python3 tests/integration_native.py
+
+  front:
+    name: Integration (front door: WireGuard, routing, HAProxy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y -q wireguard-tools haproxy iptables
+      - run: sudo python3 tests/integration_front.py
 
   docker:
     name: Integration (Docker Compose stack)

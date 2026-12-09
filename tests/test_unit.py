@@ -252,5 +252,220 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(self.server.destroyed, [])
 
 
+class SharedEdgeTests(unittest.TestCase):
+    def text(self, **extra):
+        from cli import edge
+        cfg = Config(HMAIL_EDGE_NETWORK="proxy-net", HMAIL_EDGE_CONTAINER="proxy", **extra)
+        return edge.compose_text(cfg)
+
+    def test_has_no_caddy_and_joins_the_proxy_network(self):
+        text = self.text()
+        self.assertNotIn("\n  caddy:\n", text)
+        self.assertIn("name: proxy-net\n    external: true", text)
+        self.assertIn('- "proxy:${HMAIL_MAIL_HOST}"', text)
+        self.assertIn('caddy_0: "${HMAIL_MAIL_HOST}, ${HMAIL_EDGE_HOSTS}"', text)
+        self.assertNotIn(".import", text)
+
+    def test_imports_the_proxy_snippet_into_both_https_sites(self):
+        text = self.text(HMAIL_EDGE_IMPORT="hardening")
+        self.assertIn('caddy_0.import: "hardening"', text)
+        self.assertIn('caddy.import: "hardening"', text)
+        self.assertNotIn("caddy_1.import", text)
+
+
+class FakeRelayServer:
+    """The three management objects cli.relay touches."""
+
+    def __init__(self):
+        self.objects = {"MtaRoute": [{"id": "r1", "@type": "Mx", "name": "mx"}],
+                        "MtaTlsStrategy": [{"id": "t1", "name": "default"}]}
+        self.strategy = {"route": {"else": "'mx'"}, "tls": {"else": "'default'"}}
+        self.reloads = 0
+
+    def get(self, obj):
+        return [dict(o) for o in self.objects[obj]]
+
+    def get_singleton(self, obj):
+        return dict(self.strategy)
+
+    def create(self, obj, items):
+        for value in items.values():
+            self.objects[obj].append({"id": f"new{len(self.objects[obj])}", **value})
+
+    def update(self, obj, obj_id, patch):
+        if obj == "MtaOutboundStrategy":
+            self.strategy.update(patch)
+        else:
+            next(o for o in self.objects[obj] if o["id"] == obj_id).update(patch)
+
+    def destroy(self, obj, ids):
+        self.objects[obj] = [o for o in self.objects[obj] if o["id"] not in ids]
+
+    def reload_settings(self):
+        self.reloads += 1
+
+
+class RelayTests(unittest.TestCase):
+    def test_off_by_default(self):
+        from cli import relay
+        self.assertIsNone(relay.get(FakeRelayServer()))
+        self.assertIn("no relay", relay.describe(None))
+
+    def test_set_change_and_remove(self):
+        from cli import relay
+        server = FakeRelayServer()
+        state = relay.configure(server, "smtp.relay.example", user="u", password="p")
+        self.assertEqual(state, {"host": "smtp.relay.example", "port": 587, "user": "u",
+                                 "implicit_tls": False, "allow_invalid_cert": False})
+        self.assertEqual(server.strategy["route"]["else"], "'hmail-relay'")
+        self.assertEqual(server.strategy["route"]["match"]["0"]["then"], "'local'")
+        tls = next(o for o in server.objects["MtaTlsStrategy"] if o["name"] == relay.NAME)
+        self.assertEqual(tls["startTls"], "require")
+        self.assertTrue(relay.configure(server, "smtp.relay.example", port=465, user="u", password="p")["implicit_tls"])
+        self.assertEqual([len(v) for v in server.objects.values()], [2, 2])
+        relay.disable(server)
+        self.assertIsNone(relay.get(server))
+        self.assertEqual([len(v) for v in server.objects.values()], [1, 1])
+        self.assertEqual(server.strategy, {"route": relay.DIRECT_ROUTE, "tls": relay.DIRECT_TLS})
+
+    def test_login_needs_both_parts(self):
+        from cli import relay
+        from cli.stalwart import StalwartError
+        server = FakeRelayServer()
+        for kwargs in ({"user": "u"}, {"password": "p"}, {"port": 0}):
+            with self.assertRaises(StalwartError, msg=str(kwargs)):
+                relay.configure(server, "smtp.relay.example", **kwargs)
+        self.assertEqual(server.reloads, 0)
+
+    def test_doctor_wants_the_relay_in_spf(self):
+        record = doctor.Record("example.org", "TXT", "v=spf1 mx -all")
+        plain = doctor.check_dns([record], "example.org", lambda n, t: ["v=spf1 mx -all"], relayed=True)
+        extended = doctor.check_dns([record], "example.org",
+                                    lambda n, t: ["v=spf1 mx include:spf.relay.example -all"], relayed=True)
+        self.assertEqual((plain[0].status, extended[0].status), (doctor.FAIL, doctor.OK))
+
+
+class FrontDoorTests(unittest.TestCase):
+    KEYS = dict(private_key="PRIV", peer_public="PUB", preshared="PSK", tunnel_net="10.99.25.0/30")
+
+    def test_x25519_matches_rfc_7748(self):
+        from cli import front
+        private = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        public = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        self.assertEqual(front.x25519(private).hex(), public)
+        theirs = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+        self.assertEqual(front.x25519(private, theirs).hex(),
+                         "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+    def test_tunnel_addresses(self):
+        from cli import front
+        from cli.stalwart import StalwartError
+        self.assertEqual(front.addresses("10.99.25.0/30"), ("10.99.25.1", "10.99.25.2", 30))
+        for bad in ("8.8.8.0/30", "10.0.0.0/32", "fd00::/64"):
+            with self.assertRaises(StalwartError, msg=bad):
+                front.addresses(bad)
+
+    def test_home_routes_only_port_25_into_the_tunnel(self):
+        from cli import front
+        conf = front.home_conf(**self.KEYS, endpoint="203.0.113.5", port=51820)
+        self.assertIn("Address = 10.99.25.2/30", conf)
+        self.assertIn("Table = off", conf)
+        self.assertIn("ip rule add priority 2525 ipproto 6 dport 25 lookup 2525", conf)
+        self.assertIn("MTU = 1420", conf)
+        self.assertIn("throw 192.168.0.0/16 table 2525", conf)
+        self.assertIn("Endpoint = 203.0.113.5:51820", conf)
+        self.assertIn("PersistentKeepalive", conf)
+
+    def test_vps_lets_the_home_use_port_25_only(self):
+        from cli import front
+        conf = front.vps_conf(**self.KEYS, port=51820)
+        ups = [line for line in conf.splitlines() if line.startswith("PostUp = iptables -I FORWARD 1")]
+        # Each is inserted at the top, so the catch-all drop written first ends up last.
+        self.assertTrue(ups[0].endswith("-i %i -j DROP"))
+        self.assertIn("-s 10.99.25.2 -p tcp --dport 25 -j ACCEPT", ups[1])
+        self.assertIn("AllowedIPs = 10.99.25.2/32", conf)
+        self.assertIn("SNAT --to-source @LOCAL_IP@", conf)
+        self.assertEqual(conf.count("PostUp = iptables"), conf.count("PostDown = iptables"))
+
+    def test_haproxy_announces_clients_on_mail_ports(self):
+        from cli import front
+        plain = front.haproxy_cfg("203.0.113.5", "10.99.25.2", web_proxy=False)
+        self.assertEqual(plain.count("send-proxy-v2"), len(front.MAIL_PORTS))
+        self.assertIn("bind 203.0.113.5:443\n    server home 10.99.25.2:443\n", plain)
+        both = front.haproxy_cfg("203.0.113.5", "10.99.25.2", web_proxy=True)
+        self.assertEqual(both.count("send-proxy-v2"), len(front.MAIL_PORTS + front.WEB_PORTS))
+
+    def test_a_vps_with_its_own_caddy_keeps_the_web_ports(self):
+        from cli import edge, front
+        script = front.vps_script(public_ip="203.0.113.5", tunnel_net="10.99.25.0/30", port=51821, web_proxy=False,
+                                  wg_conf="", web=front.WEB_CADDY, hosts=["mx.example.org", "mail.example.org"])
+        self.assertIn('PORTS="25 465 587 993"', script)
+        self.assertNotIn(":443", script)
+        self.assertIn("mx.example.org, mail.example.org {\n\treverse_proxy 10.99.25.2:80\n}", script)
+        self.assertIn("import $CADDY_SITES", script)
+        # Behind an existing proxy at home, the sites become HTTP for the front door alone.
+        cfg = Config(HMAIL_EDGE_NETWORK="edge", HMAIL_EDGE_CONTAINER="proxy", HMAIL_FRONT_WEB="caddy",
+                     HMAIL_FRONT_NET="10.99.25.0/30", HMAIL_EDGE_HOSTS="autoconfig.example.org, mta-sts.example.org")
+        text = edge.compose_text(cfg)
+        self.assertIn('caddy_0: "http://${HMAIL_MAIL_HOST}, http://autoconfig.example.org, '
+                      'http://mta-sts.example.org"', text)
+        self.assertEqual(text.count('"not remote_ip 10.99.25.1"'), 2)
+        self.assertNotIn("external_links", text)
+        self.assertNotIn("caddy_1", text)
+        self.assertEqual(text.count('reverse_proxy.header_up: "X-Forwarded-For {client_ip}"'), 2)
+        # Without that mode nothing changes.
+        cfg.pop("HMAIL_FRONT_WEB")
+        self.assertIn("external_links", edge.compose_text(cfg))
+
+    def test_mx_priority_is_not_compared(self):
+        record = doctor.Record("example.org", "MX", "10 mx.example.org.")
+        ok = doctor.check_dns([record], "example.org", lambda n, t: ["1 MX.example.org."])
+        self.assertEqual(ok[0].status, doctor.OK)
+        bad = doctor.check_dns([record], "example.org", lambda n, t: ["10 other.example.org."])
+        self.assertEqual(bad[0].status, doctor.FAIL)
+
+    def test_ipv6_is_accepted_on_the_front_door_too(self):
+        from cli import front
+        cfg = front.haproxy_cfg("203.0.113.5", "10.99.25.2", web_proxy=False, web=False, bind6="2001:db8::5")
+        self.assertIn("bind 203.0.113.5:25\n    bind [2001:db8::5]:25\n    server home 10.99.25.2:25 send-proxy-v2\n", cfg)
+        self.assertEqual(cfg.count("bind [2001:db8::5]:"), len(front.MAIL_PORTS))
+        door = {"public_ip": "203.0.113.5", "public_ip6": "2001:db8::5"}
+        for ips in (["203.0.113.5"], ["203.0.113.5", "2001:db8:0::5"]):
+            self.assertEqual(doctor.check_front("mx.example.org", ips, door).status, doctor.OK)
+        for ips in (["2001:db8::5"], ["203.0.113.5", "2001:db8::6"]):
+            self.assertEqual(doctor.check_front("mx.example.org", ips, door).status, doctor.FAIL)
+        # Reverse DNS of an address that only receives is not checked.
+        answers = {("mx.example.org", "A"): ["203.0.113.5"], ("mx.example.org", "AAAA"): ["2001:db8::5"],
+                   ("5.113.0.203.in-addr.arpa", "PTR"): ["mx.example.org."]}
+        checks, ips = doctor.check_addresses("mx.example.org", lambda n, t: answers[(n, t)], reverse_v6=False)
+        self.assertEqual(len(ips), 2)
+        self.assertTrue(all(c.status == doctor.OK for c in checks), checks)
+
+    def test_files_are_private_and_keys_pair_up(self):
+        import base64
+        from cli import front
+        with tempfile.TemporaryDirectory() as tmp:
+            conf, script = front.write_files(Config(), public_ip="203.0.113.5", endpoint="203.0.113.5", port=51820,
+                                             tunnel_net="10.99.25.0/30", web_proxy=True, directory=Path(tmp) / "front")
+            self.assertEqual([p.stat().st_mode & 0o777 for p in (conf, script, conf.parent)], [0o600, 0o600, 0o700])
+            home, vps = conf.read_text(), script.read_text()
+
+            def field(text, name):
+                return next(line.split(" = ", 1)[1] for line in text.splitlines() if line.startswith(name + " = "))
+
+            for mine, theirs in ((home, vps), (vps, home)):
+                private = base64.b64decode(field(mine, "PrivateKey"))
+                self.assertEqual(base64.b64encode(front.x25519(private)).decode(), field(theirs, "PublicKey"))
+            self.assertEqual(field(home, "PresharedKey"), field(vps, "PresharedKey"))
+            self.assertTrue(vps.startswith("#!/usr/bin/env bash"))
+            self.assertIn("PUBLIC_IP=203.0.113.5", vps)
+
+    def test_doctor_wants_the_mail_host_on_the_front_door(self):
+        door = {"public_ip": "203.0.113.5"}
+        self.assertEqual(doctor.check_front("mx.example.org", ["203.0.113.5"], door).status, doctor.OK)
+        for ips in (["198.51.100.1"], ["203.0.113.5", "198.51.100.1"]):
+            self.assertEqual(doctor.check_front("mx.example.org", ips, door).status, doctor.FAIL)
+
+
 if __name__ == "__main__":
     unittest.main()

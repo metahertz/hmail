@@ -1,4 +1,6 @@
 .env
+compose.edge.yaml
+front/
 .dev/
 .claude/
 .mcp.json

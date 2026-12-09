@@ -114,8 +114,10 @@ class DockerRuntime(Runtime):
         self._run("down")
 
     def refresh_edge(self):
-        # Compose recreates only Caddy, because only its environment changed.
-        self._run("up", "-d", "--no-deps", "caddy", env={"HMAIL_RECOVERY_MODE": "", "HMAIL_RECOVERY_ADMIN": ""})
+        # Compose recreates only the container whose configuration changed: Caddy
+        # (its environment), or behind a shared proxy Stalwart (its labels).
+        service = "stalwart" if self.cfg.get("HMAIL_EDGE_NETWORK") else "caddy"
+        self._run("up", "-d", "--no-deps", service, env={"HMAIL_RECOVERY_MODE": "", "HMAIL_RECOVERY_ADMIN": ""})
 
     def bootstrap_overrides(self):
         return {"tracer": {"@type": "Stdout", "enable": True, "level": "info", "ansi": False}}
