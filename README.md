@@ -24,6 +24,10 @@ categories, local AI, Gmail import, backup and upgrade tooling are not built yet
 
 ## Install
 
+[docs/getting-started.md](docs/getting-started.md) walks through a complete
+install in order: choosing a layout, `init`, a front door if you need one, DNS,
+checks, first login, upgrades and common problems. The short version:
+
 ```sh
 ./hmail init
 ```

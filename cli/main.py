@@ -78,7 +78,8 @@ def cmd_init(args) -> int:
     print(f"  Administrator:  {result['admin_user']}  /  {result['admin_password']}")
     if "user" in result:
         print(f"  First mailbox:  {result['user']}  /  {result['user_password']}")
-    print("\nThese passwords are also stored in .env. Next steps:")
+    print("\nSave these now. The administrator's password is also kept in .env; a generated")
+    print("mailbox password is shown only here (`hmail user passwd` sets a new one). Next steps:")
     print("  1. `hmail dns`     print the DNS records to create")
     print("  2. set reverse DNS (PTR) for the server IP to", cfg["HMAIL_MAIL_HOST"])
     print("  3. `hmail doctor`  verify DNS, port 25 and certificates")
