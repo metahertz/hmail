@@ -1,5 +1,7 @@
 .env
 compose.edge.yaml
+compose.monitoring.yaml
+monitoring/
 front/
 .dev/
 .claude/

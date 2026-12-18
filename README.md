@@ -9,6 +9,7 @@ assembled from existing open-source parts:
 | Webmail | [Bulwark Webmail](https://github.com/bulwarkmail/webmail) |
 | HTTPS edge | [Caddy](https://caddyserver.com) |
 | Snooze | a webmail plugin (`webmail/plugins/hmail-snooze`) and the `worker/` service |
+| Monitoring (optional) | an exporter in `worker/`, with [Prometheus](https://prometheus.io) and [Grafana](https://grafana.com/oss/grafana/), bundled or your own |
 | Setup and operations | the `hmail` CLI in this repository |
 
 Status: early. The setup flow, DNS tooling, base stack and snooze exist; inbox
@@ -47,7 +48,7 @@ Then:
 ```
 
 Other commands: `hmail up`, `hmail down`, `hmail user`, `hmail domain`,
-`hmail directory`, `hmail spam`, `hmail relay`, `hmail front`.
+`hmail directory`, `hmail spam`, `hmail relay`, `hmail front`, `hmail monitoring`.
 
 `.env` holds every generated secret, including the administrator password and
 the worker account's password, which can open any mailbox. Keep it private and
@@ -228,6 +229,74 @@ Caddyfile snippet of the proxy to apply to h-mail's sites. The proxy obtains
 the HTTPS certificates. Other containers on that network can reach Stalwart's
 HTTP port directly, so share it only with containers you trust.
 
+## Monitoring
+
+```sh
+./hmail monitoring setup          # start Prometheus and Grafana alongside h-mail
+./hmail monitoring                # where the dashboard is, and what is watched
+./hmail monitoring off
+```
+
+Setup switches on the mail server's metrics and adds one small service, the
+exporter. A single scrape of it returns:
+
+| Metrics | What they cover |
+|---|---|
+| `stalwart_*` | The mail server: messages accepted, delivered and refused, logins, sender-check failures, bans, connections, memory. |
+| `hmail_check_status{check,kind}` | Every `hmail doctor` check, re-run every five minutes: 0 ok, 1 warning, 2 failure. DNS records, reverse DNS, the blocklist, outbound port 25, the public mail and web ports. |
+| `hmail_certificate_expiry_timestamp_seconds` | When each public certificate (ports 465, 993, 443) expires. |
+| `hmail_queue_messages`, `hmail_queue_oldest_message_age_seconds` | The delivery queue. |
+| `hmail_tasks_stalled{type}` | Background tasks the mail server has stopped retrying, such as a certificate renewal. |
+| `hmail_up{component}` | Whether each part answered: `stalwart`, `worker`, `caddy` (h-mail's own), `front` (a front door's HAProxy). |
+| `hmail_snooze_*`, `caddy_*`, `haproxy_*` | The worker, h-mail's Caddy and a front door's HAProxy, passed through. |
+
+By default h-mail starts its own Prometheus, node exporter (host disk, memory,
+CPU) and Grafana, with the alert rules and the "h-mail" dashboard loaded.
+Grafana listens on loopback only: from another machine use
+`ssh -L 3000:127.0.0.1:3000 <server>` and open `http://127.0.0.1:3000/`
+(user `admin`, password `HMAIL_GRAFANA_PASSWORD` in `.env`). Grafana's usage
+reporting and update checks are switched off.
+
+**Alerts.** The rules cover the mail server or the front door being down, a
+public port or certificate failing, a `doctor` check failing for half an hour,
+certificates within 14 and 3 days of expiry, a stalled task, a queue that does
+not drain, a burst of bounces or failed logins, storage errors, and a full
+disk. They show in Grafana and Prometheus. To be told about them, pass
+`--alert-webhook <url>`: Alertmanager is started too and posts each alert to
+that URL in its
+[webhook format](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config).
+Mail is deliberately not offered as a channel: it is the thing being watched.
+
+**With a Prometheus you already run**, name a Docker network it is on:
+
+```sh
+./hmail monitoring setup --network <network>
+```
+
+Nothing but the exporter is started. It joins that network as
+`hmail-exporter-1:9105`, and `monitoring/` receives three files to add to your
+own setup: `scrape-job.yml` (an entry for `scrape_configs`), `alerts.yml` (a
+rule file, without the disk and memory rules: those need the bundled node
+exporter) and `dashboard.json` (import into Grafana; it asks which data
+source to use). The exporter has no password of its own, so every container on
+that network can read the metrics; they hold counts and check names, no mail
+or addresses.
+
+The checks look names up at this machine's own DNS resolvers and connect to
+the addresses those give, not through Docker's resolver, to which the mail
+hostname is a container. Setup records the resolvers as `HMAIL_RESOLVERS` in
+`.env`; if the machine's only resolver listens on loopback, where a container
+cannot reach it, name one with `--resolver <ip>`.
+
+With a [front door](#a-front-door-on-a-remote-server), HAProxy on the VPS
+serves its metrics on the tunnel address, and the exporter collects them
+through the tunnel; `hmail_up{component="front"}` is therefore also the check
+that the tunnel works. A VPS set up by an earlier version needs one section
+added to its HAProxy configuration, which `hmail monitoring setup` prints.
+
+Not covered: logs (use `docker compose logs`), and a message actually sent to
+and received from an outside provider.
+
 ## Snooze
 
 Open a message and pick a snooze time from its toolbar or More menu (also on a
@@ -254,7 +323,8 @@ development only and does not start the webmail or Caddy.
 
 The Docker Compose stack is tested in GitHub Actions
 (`.github/workflows/ci.yml`), which runs `tests/integration_docker.py`: a real
-`./hmail init`, mail flow, the TLS mail ports, Caddy routing and a restart. To
+`./hmail init`, mail flow, the TLS mail ports, Caddy routing, a restart, and
+`hmail monitoring setup` with its Prometheus and Grafana. To
 run it on a machine with Docker:
 
 ```sh

@@ -9,7 +9,7 @@ mail server, and a stop/start cycle. Written for CI (.github/workflows/ci.yml).
 
 It creates and then DELETES a deployment in this checkout (containers, volumes
 and .env), so it refuses to run if .env already exists. Needs Docker with the
-Compose plugin and free ports 25, 80, 443, 465, 587, 993, 4190 and 8080.
+Compose plugin and free ports 25, 80, 443, 465, 587, 993, 3000, 4190 and 8080.
 `--keep` leaves the stack running afterwards for inspection.
 """
 
@@ -166,6 +166,78 @@ def second_domain_checks(check, hmail: list[str]) -> None:
     check("the webmail is still served after Caddy was reconfigured", 200 <= status < 400, f"HTTP {status}")
 
 
+def prom_query(expr: str) -> list:
+    """An instant query against the bundled Prometheus, from inside its container."""
+    import urllib.parse
+    out = run(*COMPOSE, "exec", "-T", "prometheus", "wget", "-qO-",
+              "http://localhost:9090/api/v1/query?query=" + urllib.parse.quote(expr))
+    try:
+        return json.loads(out.stdout)["data"]["result"]
+    except (ValueError, KeyError):
+        return []
+
+
+def monitoring_checks(check, hmail: list[str]) -> None:
+    """`hmail monitoring setup` through the real CLI: the exporter, Prometheus and Grafana containers."""
+    from cli.config import Config
+    done = run(*hmail, "monitoring", "setup", timeout=900)
+    check("hmail monitoring setup succeeds", done.returncode == 0 and "Monitoring: on" in done.stdout, done.stdout[-800:])
+    if done.returncode != 0:
+        return
+    # Prometheus scrapes every 30 seconds; Caddy and the worker are starting too.
+    up = {}
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        up = {r["metric"].get("component"): r["value"][1] for r in prom_query("hmail_up")}
+        if up and all(v == "1" for v in up.values()):
+            break
+        time.sleep(5)
+    check("Prometheus scrapes the exporter, which finds the mail server, the worker and Caddy up",
+          up == {"stalwart": "1", "worker": "1", "caddy": "1"}, str(up))
+    check("the mail server's own metrics arrive", bool(prom_query("stalwart_users")))
+    status, _, _ = fetch_when_up("https", WEB_HOST, "/")
+    check("the webmail is still served with monitoring on", 200 <= status < 400, f"HTTP {status}")
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline and not prom_query("caddy_http_requests_total"):
+        time.sleep(5)
+    check("Caddy's request metrics arrive", bool(prom_query("caddy_http_requests_total")))
+    check("the host's metrics arrive from the node exporter", bool(prom_query('up{job="node"} == 1')))
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline and not prom_query("hmail_checks_timestamp_seconds"):
+        time.sleep(5)
+    check("the doctor checks are reported", bool(prom_query('hmail_check_status{kind="dns"}')))
+    rules = run(*COMPOSE, "exec", "-T", "prometheus", "wget", "-qO-", "http://localhost:9090/api/v1/rules").stdout
+    check("the alert rules are loaded", '"HmailMailServerDown"' in rules and '"HmailDiskSpaceLow"' in rules
+          and '"health":"err"' not in rules, rules[:300])
+
+    cfg = Config.load(ROOT / ".env")
+    auth = "Basic " + base64.b64encode(f"admin:{cfg['HMAIL_GRAFANA_PASSWORD']}".encode()).decode()
+    status, body = 0, b""
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", 3000, timeout=10)
+            conn.request("GET", "/api/dashboards/uid/hmail-overview", headers={"Authorization": auth})
+            resp = conn.getresponse()
+            status, body = resp.status, resp.read()
+            conn.close()
+            if status == 200:
+                break
+        except OSError as e:
+            body = str(e).encode()
+        time.sleep(3)
+    check("Grafana serves the h-mail dashboard to its administrator on loopback",
+          status == 200 and b'"title":"h-mail"' in body, f"HTTP {status}: {body[:200]!r}")
+    published = run(*COMPOSE, "port", "grafana", "3000").stdout.strip()
+    check("Grafana is published on loopback only", published == "127.0.0.1:3000", published)
+
+    off = run(*hmail, "monitoring", "off", timeout=600)
+    services = run(*COMPOSE, "ps", "--services").stdout.split()
+    check("hmail monitoring off removes its containers and keeps the rest",
+          off.returncode == 0 and "exporter" not in services and "prometheus" not in services
+          and {"stalwart", "webmail", "worker", "caddy"} <= set(services), off.stdout[-400:] + str(services))
+
+
 def main() -> int:
     keep = "--keep" in sys.argv[1:]
     if (ROOT / ".env").exists():
@@ -213,6 +285,7 @@ def main() -> int:
             check("the second domain survives a restart", status == 200 and "example.net" in run(*hmail, "domain", "list").stdout,
                   f"HTTP {status}")
             container_checks(check)
+            monitoring_checks(check, hmail)
     except Exception as e:  # report it as a failed check so the logs below are still printed
         check("test ran to completion", False, f"{type(e).__name__}: {e}")
     finally:
@@ -223,6 +296,9 @@ def main() -> int:
         if not keep:
             run(*COMPOSE, "down", "--volumes", "--remove-orphans")
             (ROOT / ".env").unlink(missing_ok=True)
+            (ROOT / "compose.monitoring.yaml").unlink(missing_ok=True)
+            import shutil
+            shutil.rmtree(ROOT / "monitoring", ignore_errors=True)
     return report.finish()
 
 

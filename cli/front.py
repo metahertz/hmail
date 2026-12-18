@@ -36,6 +36,7 @@ INTERFACE = "hmailfront"        # WireGuard interface name on both machines
 TABLE = 2525                    # routing table and rule priority on this server
 MTU = 1420                      # WireGuard over a 1500-byte internet path
 MAIL_PORTS = (25, 465, 587, 993)
+METRICS_PORT = 8405             # HAProxy's metrics, on the VPS's tunnel address only
 WEB_PORTS = (80, 443)
 DIR = ROOT / "front"
 HOME_CONF, VPS_SCRIPT = f"{INTERFACE}.conf", "hmail-front-setup.sh"
@@ -173,8 +174,23 @@ AllowedIPs = {home}/32
 """
 
 
+def haproxy_metrics(vps: str) -> str:
+    """HAProxy section serving its own metrics to the mail server's end of the tunnel.
+
+    Only the tunnel address is listened on, and WireGuard admits one peer."""
+    return f"""# Connection counts and health for monitoring (`hmail monitoring`), readable
+# from the mail server through the tunnel and from nowhere else.
+frontend metrics
+    mode http
+    bind {vps}:{METRICS_PORT}
+    timeout client 15s
+    http-request use-service prometheus-exporter if {{ path /metrics }}
+    http-request deny
+"""
+
+
 def haproxy_cfg(bind: str, home: str, *, web_proxy: bool, ports: dict[int, int] | None = None,
-                web: bool = True, bind6: str | None = None) -> str:
+                web: bool = True, bind6: str | None = None, metrics: str | None = None) -> str:
     """HAProxy configuration for the VPS: plain TCP forwarding, nothing decrypted.
 
     `ports` maps a port on the VPS to a port on this server (default: the same
@@ -184,6 +200,9 @@ def haproxy_cfg(bind: str, home: str, *, web_proxy: bool, ports: dict[int, int] 
 
     With `bind6` the same ports are also accepted on that IPv6 address. The
     tunnel itself stays IPv4; the PROXY header carries the IPv6 client address.
+
+    `metrics` is the VPS's tunnel address, on which HAProxy then serves its
+    metrics (see `haproxy_metrics`).
     """
     ports = ports or {p: p for p in MAIL_PORTS + (WEB_PORTS if web else ())}
     blocks = []
@@ -209,7 +228,7 @@ defaults
     option clitcpka
     option srvtcpka
 
-""" + "\n".join(blocks)
+""" + "\n".join(blocks + ([haproxy_metrics(metrics)] if metrics else []))
 
 
 def caddy_snippet(hosts: list[str], home: str) -> str:
@@ -227,10 +246,11 @@ def caddy_snippet(hosts: list[str], home: str) -> str:
 def vps_script(*, public_ip: str, tunnel_net: str, port: int, web_proxy: bool, wg_conf: str,
                web: str = WEB_TUNNEL, hosts: list[str] | None = None, public_ip6: str | None = None) -> str:
     """The self-contained setup script for the VPS. It embeds the VPS's private key."""
-    _, home, _ = addresses(tunnel_net)
+    vps, home, _ = addresses(tunnel_net)
     own_caddy = web == WEB_CADDY
     ports = MAIL_PORTS + (() if own_caddy else WEB_PORTS)
-    haproxy = haproxy_cfg("@LOCAL_IP@", home, web_proxy=web_proxy, web=not own_caddy, bind6=public_ip6)
+    haproxy = haproxy_cfg("@LOCAL_IP@", home, web_proxy=web_proxy, web=not own_caddy, bind6=public_ip6,
+                          metrics=vps)
     tcp_ports = ",".join(str(p) for p in ports)
     port_list = " ".join(str(p) for p in ports)
     snippet = caddy_snippet(hosts or [], home) if own_caddy else ""
@@ -373,6 +393,7 @@ if command -v ufw >/dev/null && ufw status | grep -q "^Status: active"; then
     echo "==> Opening ports in ufw"
     ufw allow "$WG_PORT/udp" >/dev/null
     ufw allow proto tcp to any port {tcp_ports} >/dev/null
+    ufw allow in on "$IFACE" proto tcp to any port {METRICS_PORT} >/dev/null
 fi
 
 echo "==> Starting the tunnel and the proxy"

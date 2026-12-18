@@ -27,6 +27,10 @@ class Check:
     status: str
     title: str
     detail: str = ""
+    # A name for the check that does not change with its outcome, and the
+    # group it belongs to. Monitoring labels its metrics with them.
+    key: str = ""
+    kind: str = ""
 
 
 def parse_zone(text: str) -> list[Record]:
@@ -122,6 +126,8 @@ def check_dns(records: list[Record], domain: str, resolve=dnsutil.resolve, *, re
             status = FAIL if _is_required(r, domain) else WARN
             found = "; ".join(v[:70] for v in live) if live else "no record"
             checks.append(Check(status, label, f"expected {r.value[:90]!r}, found {found}"))
+    for r, check in zip(records, checks):
+        check.key, check.kind = f"{r.type} {r.name}", "dns"
     return checks
 
 
@@ -136,23 +142,26 @@ def check_addresses(mail_host: str, resolve=dnsutil.resolve, *, reverse: bool = 
         try:
             ips += resolve(mail_host, rtype)
         except dnsutil.DnsError as e:
-            checks.append(Check(WARN, f"{rtype} {mail_host}", str(e)))
+            checks.append(Check(WARN, f"{rtype} {mail_host}", str(e), key=f"{rtype} {mail_host}", kind="dns"))
+    # Always reported, so that monitoring has a value for it in both states.
     if not ips:
-        checks.append(Check(FAIL, f"A {mail_host}", "the mail hostname does not resolve"))
+        checks.append(Check(FAIL, f"A {mail_host}", "the mail hostname does not resolve",
+                            key=f"address {mail_host}", kind="dns"))
         return checks, ips
+    checks.append(Check(OK, f"{mail_host} resolves to {', '.join(ips)}", key=f"address {mail_host}", kind="dns"))
     for ip in ips if reverse else []:
         if ":" in ip and not reverse_v6:
             continue
         try:
             ptr = [p.rstrip(".") for p in resolve(dnsutil.reverse_name(ip), "PTR")]
         except dnsutil.DnsError as e:
-            checks.append(Check(WARN, f"PTR {ip}", str(e)))
+            checks.append(Check(WARN, f"PTR {ip}", str(e), key=f"PTR {ip}", kind="send"))
             continue
         if mail_host.lower() in ptr:
-            checks.append(Check(OK, f"PTR {ip} -> {mail_host}"))
+            checks.append(Check(OK, f"PTR {ip} -> {mail_host}", key=f"PTR {ip}", kind="send"))
         else:
             checks.append(Check(FAIL, f"PTR {ip}", f"reverse DNS is {ptr or 'missing'}, must be {mail_host}; "
-                                                    "set it at your hosting provider"))
+                                                    "set it at your hosting provider", key=f"PTR {ip}", kind="send"))
     return checks, ips
 
 
@@ -174,6 +183,8 @@ def check_blocklist(ips: list[str], zone: str = "zen.spamhaus.org", resolve=dnsu
                                 "the blocklist refused this resolver; check manually from the server"))
         else:
             checks.append(Check(FAIL, f"{ip} is listed on {zone}", f"return codes {answers}"))
+    for ip, check in zip([ip for ip in ips if ":" not in ip], checks):
+        check.key, check.kind = f"blocklist {ip}", "send"
     return checks
 
 
@@ -236,16 +247,73 @@ def check_relay(via: dict, timeout: float = 10) -> Check:
         return Check(FAIL, title, f"cannot connect: {e}")
 
 
+def _open(host: str, port: int, timeout: float, resolve=dnsutil.resolve) -> socket.socket:
+    """Connect to host:port at an address DNS gives for the name.
+
+    The system's own name lookup is not used: it also reads the hosts file and,
+    in a container, knows other containers by name. These checks are about the
+    address the rest of the world is given."""
+    addresses = []
+    try:
+        ipaddress.ip_address(host)
+        addresses = [host]
+    except ValueError:
+        for rtype in ("A", "AAAA"):
+            try:
+                addresses += resolve(host, rtype)
+            except dnsutil.DnsError:
+                pass
+    last = None
+    for address in addresses or [host]:
+        try:
+            return socket.create_connection((address, port), timeout=timeout)
+        except OSError as e:
+            last = e
+    raise last
+
+
 def check_tls(host: str, port: int, timeout: float = 10) -> Check:
     title = f"TLS certificate {host}:{port}"
+    tag = {"key": f"TLS {host}:{port}", "kind": "reach"}
     try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
+        with _open(host, port, timeout) as raw:
             with ssl.create_default_context().wrap_socket(raw, server_hostname=host):
-                return Check(OK, title)
+                return Check(OK, title, **tag)
     except ssl.SSLCertVerificationError as e:
-        return Check(FAIL, title, e.verify_message or str(e))
+        return Check(FAIL, title, e.verify_message or str(e), **tag)
     except OSError as e:
-        return Check(FAIL, title, f"cannot connect: {e}")
+        return Check(FAIL, title, f"cannot connect: {e}", **tag)
+
+
+def certificate_expiry(host: str, port: int, timeout: float = 10) -> float | None:
+    """When the certificate served on host:port stops being valid (Unix time).
+
+    None if it cannot be fetched or does not verify, which `check_tls` reports."""
+    try:
+        with _open(host, port, timeout) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
+                return float(ssl.cert_time_to_seconds(tls.getpeercert()["notAfter"]))
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def check_smtp_inbound(host: str, port: int = 25, timeout: float = 10) -> Check:
+    """Does the mail hostname answer on port 25, the way other mail servers reach it?
+
+    Connects to the public address, so it also covers a router's port forward
+    or a front door. On a network that cannot reach its own public address from
+    inside (no NAT loopback) this fails although mail from outside arrives."""
+    title = f"incoming mail port {host}:{port}"
+    tag = {"key": f"SMTP {host}:{port}", "kind": "reach"}
+    try:
+        with _open(host, port, timeout) as s:
+            s.settimeout(timeout)
+            banner = s.recv(200).decode("ascii", "replace").strip()
+    except OSError as e:
+        return Check(FAIL, title, f"cannot connect: {e}", **tag)
+    if banner.startswith("220"):
+        return Check(OK, f"{title} answers", **tag)
+    return Check(FAIL, title, f"answered {banner[:80]!r} instead of a 220 greeting", **tag)
 
 
 def check_front(mail_host: str, ips: list[str], door: dict) -> Check:
@@ -276,17 +344,23 @@ def run(cfg: Config, server: Stalwart, *, domains: list[str] | None = None,
     # Through a front door mail is sent over IPv4 only.
     checks, ips = check_addresses(mail_host, reverse=not via, reverse_v6=not door)
     if door and ips:
-        checks.append(check_front(mail_host, ips, door))
+        checks.append(_tag(check_front(mail_host, ips, door), "front door address", "dns"))
     for domain in domains or [cfg["HMAIL_DOMAIN"]]:
         checks += check_dns(expected_records(server, domain), domain, relayed=bool(via))
     if via:
-        checks.append(check_relay(via))
+        checks.append(_tag(check_relay(via), "relay", "send"))
     else:
-        checks.append(check_outbound_25(probe_domain))
+        checks.append(_tag(check_outbound_25(probe_domain), "outbound port 25", "send"))
         checks += check_blocklist(ips)
     if ips:
-        checks += [check_tls(mail_host, 465), check_tls(mail_host, 993), check_tls(web_host, 443)]
+        checks += [check_smtp_inbound(mail_host), check_tls(mail_host, 465), check_tls(mail_host, 993),
+                   check_tls(web_host, 443)]
     return checks
+
+
+def _tag(check: Check, key: str, kind: str) -> Check:
+    check.key, check.kind = key, kind
+    return check
 
 
 def render(checks: list[Check]) -> str:

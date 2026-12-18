@@ -107,7 +107,8 @@ class DockerRuntime(Runtime):
     def up(self):
         # --build: the worker image is built from this checkout, so an updated
         # checkout takes effect on the next `hmail up`.
-        self._run("up", "-d", "--build", "--force-recreate",
+        # --remove-orphans: services of a feature that was switched off (monitoring).
+        self._run("up", "-d", "--build", "--force-recreate", "--remove-orphans",
                   env={"HMAIL_RECOVERY_MODE": "", "HMAIL_RECOVERY_ADMIN": ""})
 
     def down(self):

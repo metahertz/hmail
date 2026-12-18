@@ -10,6 +10,9 @@
 {
 	{$HMAIL_CADDY_OPTIONS}
 
+	# Count requests, for `hmail monitoring`; served on port 9180 below.
+	metrics
+
 	# Behind a front door (`hmail front`), connections arrive from its end of
 	# the tunnel and start with a PROXY protocol header naming the real client.
 	# Only that address is believed; without a front door, only this container
@@ -22,6 +25,12 @@
 			tls
 		}
 	}
+}
+
+# Caddy's own metrics, for the exporter of `hmail monitoring`. The port is not
+# published: it can only be reached from inside the Docker networks.
+http://:9180 {
+	metrics
 }
 
 # Webmail

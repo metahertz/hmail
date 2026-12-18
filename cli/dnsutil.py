@@ -7,6 +7,7 @@ never involves a third-party DNS-over-HTTPS service.
 from __future__ import annotations
 
 import ipaddress
+import os
 import secrets
 import socket
 import struct
@@ -20,6 +21,13 @@ class DnsError(RuntimeError):
 
 
 def system_resolvers(path: str = "/etc/resolv.conf") -> list[str]:
+    """The resolvers to ask: HMAIL_RESOLVERS (comma-separated addresses) if set, else the system's.
+
+    The override is for containers, whose configured resolver is Docker's own:
+    it answers for other containers' names, the mail hostname among them."""
+    override = [s.strip() for s in os.environ.get("HMAIL_RESOLVERS", "").split(",") if s.strip()]
+    if override and path == "/etc/resolv.conf":
+        return override
     servers = []
     try:
         for line in open(path):

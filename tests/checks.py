@@ -102,11 +102,13 @@ def mail_checks(report: Report, cfg, runtime, imap_connect) -> None:
         check("ordinary users cannot impersonate", False, "alice opened bob's session")
     except StalwartError:
         check("ordinary users cannot impersonate", True)
-    # The worker may read the account list (to find mailboxes) and nothing more.
+    # The worker may read the account list (to find mailboxes) and what monitoring
+    # reports on (domains' DNS records, the queue, tasks), and nothing more.
     plain_worker = Stalwart(url, cfg["HMAIL_WORKER_USER"], cfg["HMAIL_WORKER_PASSWORD"])
     bob_id = next(a["id"] for a in admin.get("Account") if a["name"] == "bob")
     for what, attempt in (("change an account", lambda: plain_worker.update("Account", bob_id, {"description": "x"})),
-                          ("read server settings", lambda: plain_worker.get("Domain"))):
+                          ("read server settings", lambda: plain_worker.get("NetworkListener")),
+                          ("read the certificate settings", lambda: plain_worker.get("AcmeProvider"))):
         try:
             attempt()
             check(f"worker cannot {what}", False, "it was allowed")
@@ -798,3 +800,135 @@ def front_checks(report: Report, cfg, runtime, workdir) -> None:
         restart()
     code = smtp_deliver(runtime.SMTP_PORT, f"front-off-{run}", "sender@example.net", "direct again")
     check("without a front door, mail is accepted directly again", code == 250, f"SMTP {code}")
+
+
+def monitoring_checks(report: Report, cfg, runtime, workdir) -> None:
+    """The exporter against a real mail server: its one endpoint carries every part's metrics.
+
+    The worker and the exporter run as they do in their containers, as separate
+    processes configured through the environment.
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from cli import front, monitoring
+    from worker import exporter as exporter_module
+
+    check = report.check
+    admin = bootstrap.admin_client(cfg)
+    url, secret = cfg["HMAIL_MGMT_URL"], "it-metrics-secret"
+    worker_login = (cfg["HMAIL_WORKER_USER"], cfg["HMAIL_WORKER_PASSWORD"])
+
+    def scrape(target: str, auth: tuple | None = None) -> tuple[int, str]:
+        try:
+            return 200, exporter_module.fetch(target, auth, timeout=20)
+        except urllib.error.HTTPError as e:
+            return e.code, ""
+        except OSError as e:
+            return 0, str(e)
+
+    endpoint = f"{url}/metrics/prometheus"
+    check("the mail server serves no metrics until monitoring is set up", scrape(endpoint)[0] == 404)
+    monitoring.grant(admin, cfg["HMAIL_WORKER_USER"])
+    monitoring.enable(admin, secret)
+    time.sleep(1)
+    code, text = scrape(endpoint, (monitoring.METRICS_USER, secret))
+    check("the mail server's metrics endpoint answers with the generated password",
+          code == 200 and "stalwart_users" in text, f"HTTP {code}")
+    check("and refuses anyone without it",
+          scrape(endpoint)[0] == 401 and scrape(endpoint, (monitoring.METRICS_USER, "wrong"))[0] == 401)
+
+    as_worker = Stalwart(url, *worker_login)
+    try:
+        queue = exporter_module.queue_metrics(as_worker, time.time())
+        exporter_module.task_metrics(as_worker)
+        check("the service account can read the delivery queue and the task list",
+              queue[0].samples[0][1] >= 0)
+    except (StalwartError, KeyError) as e:
+        check("the service account can read the delivery queue and the task list", False, str(e))
+    try:
+        as_worker.update("Metrics", "singleton", {"prometheus": {"@type": "Disabled"}})
+        check("the service account still cannot change settings", False, "it switched the metrics endpoint off")
+    except StalwartError:
+        check("the service account still cannot change settings", True)
+
+    env = {**os.environ, "HMAIL_STALWART_URL": url, "HMAIL_WORKER_USER": worker_login[0], "HMAIL_WORKER_PASSWORD": worker_login[1],
+           "HMAIL_METRICS_USER": monitoring.METRICS_USER, "HMAIL_METRICS_SECRET": secret,
+           "HMAIL_DOMAIN": cfg["HMAIL_DOMAIN"], "HMAIL_MAIL_HOST": cfg["HMAIL_MAIL_HOST"],
+           "HMAIL_WEB_HOST": cfg["HMAIL_WEB_HOST"], "HMAIL_METRICS_PORT": "19102", "HMAIL_EXPORTER_PORT": "19105",
+           "HMAIL_SNOOZE_INTERVAL": "5", "HMAIL_CHECK_INTERVAL": "30"}
+    sources = {"worker": "http://127.0.0.1:19102/metrics", "gone": "http://127.0.0.1:9/metrics"}
+    procs = []
+    if shutil.which("haproxy"):
+        text = front.haproxy_cfg("127.0.0.1", "127.0.0.1", web_proxy=False, ports={12526: runtime.SMTP_PORT},
+                                 metrics="127.0.0.1")
+        text = "\n".join(line for line in text.splitlines() if line.strip() not in ("user haproxy", "group haproxy"))
+        with open(f"{workdir}/haproxy-metrics.cfg", "w") as f:
+            f.write(text + "\n")
+        procs.append(subprocess.Popen(["haproxy", "-f", f"{workdir}/haproxy-metrics.cfg"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        sources["front"] = f"http://127.0.0.1:{front.METRICS_PORT}/metrics"
+    else:
+        print("[skip] haproxy is not installed; its metrics section was not run")
+    env["HMAIL_EXPORTER_SOURCES"] = ",".join(f"{k}={v}" for k, v in sources.items())
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env["PYTHONPATH"] = root
+    log = open(f"{workdir}/monitoring.log", "ab")
+    for module in ("worker", "worker.exporter"):
+        procs.append(subprocess.Popen([sys.executable, "-m", module], cwd=root, env=env, stdout=log, stderr=log))
+    try:
+        target, text = "http://127.0.0.1:19105/metrics", ""
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            code, text = scrape(target)
+            # The checks take a while: they look up DNS and probe port 25.
+            if code == 200 and "hmail_checks_timestamp_seconds" in text and "hmail_snooze_last_success" in text:
+                break
+            time.sleep(2)
+        lines = text.splitlines()
+        check("the exporter answers with the checks' results", "hmail_checks_timestamp_seconds" in text,
+              f"HTTP {code}: {text[:300]!r}")
+        check("it passes on the mail server's metrics and reports it up",
+              'hmail_up{component="stalwart"} 1' in lines and any(l.startswith("stalwart_users ") for l in lines))
+        check("it passes on the worker's metrics",
+              'hmail_up{component="worker"} 1' in lines and any(l.startswith("hmail_snooze_passes_total ") for l in lines))
+        check("a part that does not answer is reported down, without failing the scrape",
+              'hmail_up{component="gone"} 0' in lines)
+        if "front" in sources:
+            check("it passes on the metrics HAProxy serves with the generated configuration",
+                  'hmail_up{component="front"} 1' in lines
+                  and any(l.startswith('haproxy_frontend_status{proxy="port12526"') for l in lines),
+                  str([l for l in lines if "hmail_up" in l]))
+        # Earlier checks may have left a message waiting, so only the shape is fixed.
+        queue = dict(l.split(" ") for l in lines if l.startswith("hmail_queue"))
+        waiting, age = queue.get("hmail_queue_messages"), queue.get("hmail_queue_oldest_message_age_seconds")
+        check("it reports the delivery queue's size and its oldest message's age",
+              waiting is not None and age is not None and (float(age) > 0) == (float(waiting) > 0), str(queue))
+        # example.org's real DNS has none of this server's records, so these fail
+        # (or warn, where there is no DNS at all); either way they are reported.
+        statuses = {l.rsplit(" ", 1)[0]: l.rsplit(" ", 1)[1] for l in lines if l.startswith("hmail_check_status{")}
+        mx = statuses.get('hmail_check_status{check="MX example.org",kind="dns"}')
+        address = statuses.get('hmail_check_status{check="address mx.example.org",kind="dns"}')
+        check("every doctor check is reported with a stable name", mx in ("1", "2") and address == "2"
+              and any('kind="send"' in k for k in statuses), str(statuses)[:600])
+        names = [l.split("{")[0].split(" ")[0] for l in lines if l.startswith("# TYPE ")]
+        types = [l.split(" ")[2] for l in lines if l.startswith("# TYPE ")]
+        check("no metric family appears twice in one scrape", len(types) == len(set(types)) and len(names) > 20,
+              str(sorted(t for t in set(types) if types.count(t) > 1)))
+    finally:
+        for proc in procs:
+            proc.terminate()
+        for proc in procs:
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        log.close()
+        if report.failed:
+            print(open(f"{workdir}/monitoring.log", errors="replace").read()[-1500:])
+    monitoring.disable(admin)
+    time.sleep(1)
+    check("switching monitoring off closes the mail server's metrics endpoint",
+          scrape(endpoint, (monitoring.METRICS_USER, secret))[0] == 404)
+

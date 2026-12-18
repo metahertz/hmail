@@ -222,6 +222,30 @@ Add people with `./hmail user add <name>`; see the
 [README](../README.md#mailboxes-aliases-and-domains) for aliases and extra
 domains.
 
+## 9. Watch it
+
+`hmail doctor` tells you how things are when you ask. To be told when they
+change, switch on monitoring:
+
+```sh
+./hmail monitoring setup                       # h-mail's own Prometheus and Grafana
+./hmail monitoring setup --network dc-edge     # or: a Prometheus you already run, on this Docker network
+```
+
+Either way the `doctor` checks are re-run every five minutes and become
+metrics next to the mail server's own, with alert rules and a Grafana
+dashboard. With the second form, add the three files written to `monitoring/`
+to your Prometheus and Grafana:
+
+1. `scrape-job.yml`: paste under `scrape_configs` in your `prometheus.yml`.
+2. `alerts.yml`: copy next to it and list it under `rule_files`.
+3. `dashboard.json`: import in Grafana, or drop it into a provisioned
+   dashboards folder.
+
+Then reload Prometheus. With a front door set up by an earlier version of
+h-mail, also add the HAProxy section the command prints to the VPS. Details
+are in the [README](../README.md#monitoring).
+
 ## Upgrading Stalwart
 
 h-mail pins the Stalwart version in `.env`. There is no upgrade command yet;
@@ -267,4 +291,5 @@ mail is lost.
 | Mail to large providers is refused or lands in spam | Missing or wrong PTR, a residential sending address, or a new address with no reputation yet. Run `./hmail doctor`. |
 | Nothing arrives from outside | No MX record, port 25 not reachable from the internet, or the record is proxied. |
 | `/admin/` returns 404 | The admin interface needs a newer Stalwart. See [Upgrading Stalwart](#upgrading-stalwart). |
+| The dashboard shows `front` down but mail flows | The VPS's HAProxy has no metrics section yet. `./hmail monitoring setup` prints it. |
 | The tunnel is up but no mail passes | On the VPS: `systemctl status hmail-front-proxy`. On the mail server: `ip rule` should list a rule for port 25 with table 2525. |

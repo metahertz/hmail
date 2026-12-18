@@ -6,9 +6,10 @@ import argparse
 import getpass
 import ipaddress
 import os
+import re
 import sys
 
-from . import accounts, bootstrap, doctor, edge, front, relay, spam
+from . import accounts, bootstrap, doctor, edge, front, monitoring, relay, spam
 from .config import Config, new_secret
 from .runtime import RuntimeError_, get_runtime
 from .stalwart import StalwartError
@@ -349,6 +350,7 @@ def cmd_front_setup(args) -> int:
     cfg.save()
     if edge.enabled(cfg):
         edge.write(cfg)
+    _refresh_monitoring(cfg)
     server = bootstrap.admin_client(cfg)
     front.trust(server, f"{vps}/32")
     front.exempt(server, vps)
@@ -377,6 +379,7 @@ def cmd_front_off(args) -> int:
     cfg.save()
     if edge.enabled(cfg):
         edge.write(cfg)
+    _refresh_monitoring(cfg)
     server = bootstrap.admin_client(cfg)
     front.trust(server, None)
     front.exempt(server, None)
@@ -386,6 +389,95 @@ def cmd_front_off(args) -> int:
     print(f"\nNow stop the tunnel on this server (as root):\n"
           f"  systemctl disable --now wg-quick@{front.INTERFACE} && rm /etc/wireguard/{front.HOME_CONF}\n"
           f"and on the VPS run `bash {front.VPS_SCRIPT} --remove`. Then point DNS back at this server.")
+    return 0
+
+
+def _refresh_monitoring(cfg: Config) -> None:
+    """Rewrite monitoring's files after a change to what there is to watch (a front door)."""
+    if monitoring.get(cfg):
+        monitoring.write(cfg)
+
+
+def _front_metrics_note(cfg: Config) -> str:
+    door = front.get(cfg)
+    if not door:
+        return ""
+    return (f"\n\nThe front door's HAProxy serves its metrics once its configuration has the section below.\n"
+            f"A VPS set up before this version lacks it: there, append it to /etc/haproxy/hmail-front.cfg\n"
+            f"and run `systemctl restart hmail-front-proxy`.\n\n{front.haproxy_metrics(door['vps'])}")
+
+
+def cmd_monitoring_show(args) -> int:
+    cfg = _initialised()
+    print(monitoring.describe(cfg))
+    return 0
+
+
+def cmd_monitoring_setup(args) -> int:
+    cfg = _initialised()
+    if cfg["HMAIL_RUNTIME"] != "docker":
+        sys.exit("error: monitoring needs the docker runtime")
+    if args.network and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.network):
+        sys.exit(f"error: {args.network!r} is not a Docker network name")
+    if args.alert_webhook:
+        if args.network:
+            sys.exit("error: --alert-webhook configures h-mail's own Alertmanager; with --network, "
+                     "alerts are sent by the Prometheus you already run")
+        if not re.fullmatch(r"https?://[^\s\"'\\]+", args.alert_webhook):
+            sys.exit(f"error: {args.alert_webhook!r} is not an http(s) URL")
+    resolvers = args.resolver or [r for r in (cfg.get("HMAIL_RESOLVERS") or "").split(",") if r] \
+        or monitoring.host_resolvers()
+    for resolver in resolvers:
+        try:
+            ipaddress.ip_address(resolver)
+        except ValueError:
+            sys.exit(f"error: {resolver!r} is not an IP address")
+    if not resolvers:
+        sys.exit("error: this machine's DNS resolver only listens on loopback, where containers cannot reach it.\n"
+                 "Name one the checks can ask with --resolver <ip> (your provider's, or a public one).")
+    cfg["HMAIL_RESOLVERS"] = ",".join(resolvers)
+    server = bootstrap.admin_client(cfg)
+    monitoring.grant(server, cfg["HMAIL_WORKER_USER"])
+    cfg.setdefault("HMAIL_METRICS_SECRET", new_secret())
+    monitoring.enable(server, cfg["HMAIL_METRICS_SECRET"])
+    for key, value in (("HMAIL_MONITOR_NETWORK", args.network), ("HMAIL_ALERT_WEBHOOK", args.alert_webhook),
+                       ("HMAIL_GRAFANA_PORT", str(args.grafana_port) if args.grafana_port else None)):
+        cfg.pop(key, None)
+        if value:
+            cfg[key] = value
+    if not args.network:
+        cfg.setdefault("HMAIL_GRAFANA_PASSWORD", new_secret(12))
+    cfg["COMPOSE_FILE"] = monitoring.compose_files(cfg, on=True)
+    cfg.save()
+    monitoring.write(cfg)
+    print("Restarting the stack with the exporter" + ("" if args.network else ", Prometheus and Grafana") + " ...")
+    get_runtime(cfg).up()
+    server.wait_ready(120)
+    print("\n" + monitoring.describe(cfg) + _front_metrics_note(cfg))
+    return 0
+
+
+def cmd_monitoring_off(args) -> int:
+    cfg = _initialised()
+    if not monitoring.get(cfg):
+        print(monitoring.describe(cfg))
+        return 0
+    monitoring.disable(bootstrap.admin_client(cfg))
+    for key in ("HMAIL_METRICS_SECRET", "HMAIL_MONITOR_NETWORK", "HMAIL_ALERT_WEBHOOK", "HMAIL_GRAFANA_PORT",
+                "HMAIL_RESOLVERS"):
+        cfg.pop(key, None)
+    remaining = monitoring.compose_files(cfg, on=False)
+    if remaining == "compose.yaml":
+        cfg.pop("COMPOSE_FILE", None)
+    else:
+        cfg["COMPOSE_FILE"] = remaining
+    cfg.save()
+    (monitoring.ROOT / monitoring.COMPOSE_NAME).unlink(missing_ok=True)
+    get_runtime(cfg).up()
+    bootstrap.admin_client(cfg).wait_ready(120)
+    print(monitoring.describe(cfg))
+    print("The files in monitoring/ and any stored metrics (Docker volumes hmail_prometheus-data and\n"
+          "hmail_grafana-data) were left in place.")
     return 0
 
 
@@ -505,6 +597,21 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--force", action="store_true", help="replace an existing front door with new keys")
     a.set_defaults(fn=cmd_front_setup)
     fsub.add_parser("off", help="stop using the front door").set_defaults(fn=cmd_front_off)
+
+    s = sub.add_parser("monitoring", help="metrics, a dashboard and alerts through Prometheus and Grafana")
+    s.set_defaults(fn=cmd_monitoring_show)
+    msub = s.add_subparsers(dest="monitoring_cmd")
+    msub.add_parser("show", help="show whether monitoring is on and how to reach it").set_defaults(fn=cmd_monitoring_show)
+    a = msub.add_parser("setup", help="switch on metrics; start Prometheus and Grafana, or attach to yours")
+    a.add_argument("--network", metavar="NAME",
+                   help="do not start Prometheus and Grafana; let the Prometheus on this Docker network scrape h-mail")
+    a.add_argument("--alert-webhook", metavar="URL",
+                   help="also start Alertmanager and have it post every alert to this URL")
+    a.add_argument("--grafana-port", type=int, metavar="PORT", help="loopback port for Grafana (default 3000)")
+    a.add_argument("--resolver", action="append", metavar="IP",
+                   help="DNS resolver for the checks (repeatable; default: this machine's, if a container can reach them)")
+    a.set_defaults(fn=cmd_monitoring_setup)
+    msub.add_parser("off", help="switch monitoring off").set_defaults(fn=cmd_monitoring_off)
 
     s = sub.add_parser("relay", help="send outgoing mail through another mail server")
     s.set_defaults(fn=cmd_relay_show)

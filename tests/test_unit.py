@@ -53,7 +53,7 @@ class ZoneTests(unittest.TestCase):
             return {"A": ["192.0.2.10"], "AAAA": [], "PTR": ["static.host.example.net."]}[rtype]
         checks, ips = doctor.check_addresses("mx.example.org", resolve=resolve)
         self.assertEqual(ips, ["192.0.2.10"])
-        self.assertEqual([c.status for c in checks], [doctor.FAIL])
+        self.assertEqual([c.status for c in checks], [doctor.OK, doctor.FAIL])
 
     def test_blocklist_codes(self):
         listed = doctor.check_blocklist(["192.0.2.10"], resolve=lambda n, t: ["127.0.0.4"])
@@ -465,6 +465,258 @@ class FrontDoorTests(unittest.TestCase):
         self.assertEqual(doctor.check_front("mx.example.org", ["203.0.113.5"], door).status, doctor.OK)
         for ips in (["198.51.100.1"], ["203.0.113.5", "198.51.100.1"]):
             self.assertEqual(doctor.check_front("mx.example.org", ips, door).status, doctor.FAIL)
+
+
+
+class CheckKeyTests(unittest.TestCase):
+    """Monitoring labels a check by its key, which must not change with the outcome."""
+
+    def test_dns_keys_are_the_same_whether_the_record_is_right_or_wrong(self):
+        records = doctor.parse_zone(ZONE)
+        right = {(r.name, r.type): [r.value] for r in records}
+        good = doctor.check_dns(records, "example.org", lambda n, t: right.get((n, t), []))
+        bad = doctor.check_dns(records, "example.org", lambda n, t: [])
+        self.assertEqual({c.status for c in good}, {doctor.OK})
+        self.assertNotIn(doctor.OK, {c.status for c in bad})
+        self.assertEqual([c.key for c in good], [c.key for c in bad])
+        self.assertEqual(good[0].key, "MX example.org")
+        self.assertEqual({c.kind for c in good}, {"dns"})
+        self.assertEqual(len({c.key for c in good}), len(records))
+
+    def test_address_and_blocklist_keys(self):
+        answers = {("mx.example.org", "A"): ["203.0.113.5"], ("mx.example.org", "AAAA"): [],
+                   ("5.113.0.203.in-addr.arpa", "PTR"): ["mx.example.org."]}
+        checks, ips = doctor.check_addresses("mx.example.org", lambda n, t: answers[(n, t)])
+        self.assertEqual([(c.key, c.kind) for c in checks],
+                         [("address mx.example.org", "dns"), ("PTR 203.0.113.5", "send")])
+        listed = doctor.check_blocklist(["2001:db8::1", "203.0.113.5"], resolve=lambda n, t: ["127.0.0.2"])
+        self.assertEqual([(c.key, c.status) for c in listed], [("blocklist 203.0.113.5", doctor.FAIL)])
+
+    def test_inbound_smtp_check_reads_the_greeting(self):
+        import socket
+        import threading
+        for greeting, status in ((b"220 mx.example.org ESMTP\r\n", doctor.OK), (b"554 go away\r\n", doctor.FAIL)):
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                port = listener.getsockname()[1]
+
+                def answer():
+                    conn, _ = listener.accept()
+                    conn.sendall(greeting)
+                    conn.close()
+                threading.Thread(target=answer, daemon=True).start()
+                check = doctor.check_smtp_inbound("127.0.0.1", port, timeout=5)
+            self.assertEqual((check.status, check.key, check.kind), (status, f"SMTP 127.0.0.1:{port}", "reach"))
+        self.assertEqual(doctor.check_smtp_inbound("127.0.0.1", port, timeout=2).status, doctor.FAIL)
+
+
+class MetricsFormatTests(unittest.TestCase):
+    def test_render(self):
+        from worker.metrics import Metric, render
+        m = Metric("hmail_check_status", "Outcome.")
+        m.set(2, check='TXT "x"\\y', kind="dns")
+        m.set(0, check="MX example.org", kind="dns")
+        m.set(1, check="MX example.org", kind="dns")
+        counter = Metric("hmail_snooze_woken_total", "Woken.", "counter")
+        counter.inc()
+        counter.inc(2)
+        self.assertEqual(render([m, counter, Metric("hmail_empty", "No samples.")]), (
+            "# HELP hmail_check_status Outcome.\n# TYPE hmail_check_status gauge\n"
+            'hmail_check_status{check="TXT \\"x\\"\\\\y",kind="dns"} 2\n'
+            'hmail_check_status{check="MX example.org",kind="dns"} 1\n'
+            "# HELP hmail_snooze_woken_total Woken.\n# TYPE hmail_snooze_woken_total counter\n"
+            "hmail_snooze_woken_total 3\n"))
+
+    def test_merge_keeps_a_family_from_the_first_source_only(self):
+        from worker.exporter import merge
+        ours = "# HELP hmail_up Up.\n# TYPE hmail_up gauge\nhmail_up 1\n"
+        caddy = ("# HELP go_goroutines Goroutines.\n# TYPE go_goroutines gauge\ngo_goroutines 12\n"
+                 "# TYPE caddy_requests_total counter\ncaddy_requests_total{code=\"200\"} 5\n")
+        other = ("# TYPE go_goroutines gauge\ngo_goroutines 40\n\n"
+                 "# TYPE haproxy_up gauge\nhaproxy_up 1\n# EOF\n")
+        merged = merge([ours, caddy, other])
+        self.assertEqual(merged.count("go_goroutines "), 3)       # HELP, TYPE and one sample
+        self.assertIn("go_goroutines 12\n", merged)
+        self.assertNotIn("go_goroutines 40", merged)
+        self.assertIn("haproxy_up 1\n", merged)
+        self.assertIn('caddy_requests_total{code="200"} 5\n', merged)
+        self.assertNotIn("EOF", merged)
+        self.assertEqual(merge([]), "")
+
+    def test_queue_times(self):
+        from worker.exporter import parse_time
+        self.assertEqual(parse_time("2026-12-09T10:00:00Z"), 1796810400.0)
+        self.assertEqual(parse_time("2026-12-09T10:00:00.123456Z"), 1796810400.0)
+        self.assertIsNone(parse_time(None))
+
+
+class FakeMonitoredServer:
+    def __init__(self, permissions=None):
+        self.account = {"id": "w1", "emailAddress": "hmail-worker@example.org",
+                        "permissions": permissions or {"@type": "Merge", "disabledPermissions": {},
+                                                       "enabledPermissions": {"impersonate": True}}}
+        self.updates, self.reloads = [], 0
+
+    def get(self, obj, ids=None):
+        return [self.account, {"id": "u1", "emailAddress": "alice@example.org"}] if obj == "Account" else []
+
+    def update(self, obj, obj_id, patch):
+        self.updates.append((obj, obj_id, patch))
+        if obj == "Account":
+            self.account.update(patch)
+
+    def reload_settings(self):
+        self.reloads += 1
+
+
+class MonitoringTests(unittest.TestCase):
+    BASE = dict(HMAIL_DOMAIN="example.org", HMAIL_MAIL_HOST="mx.example.org", HMAIL_WEB_HOST="mail.example.org",
+                HMAIL_METRICS_SECRET="s3cret")
+
+    def test_off_until_set_up(self):
+        from cli import monitoring
+        self.assertIsNone(monitoring.get(Config()))
+        self.assertIn("off", monitoring.describe(Config()))
+
+    def test_grant_adds_read_permissions_and_keeps_the_rest(self):
+        from cli import monitoring
+        from cli.stalwart import StalwartError
+        server = FakeMonitoredServer()
+        monitoring.grant(server, "HMAIL-worker@example.org")
+        allowed = server.account["permissions"]["enabledPermissions"]
+        self.assertTrue(allowed["impersonate"])
+        self.assertTrue(all(allowed[p] for p in monitoring.READ_PERMISSIONS))
+        self.assertFalse(any("Update" in p or "Create" in p or "Destroy" in p for p in monitoring.READ_PERMISSIONS))
+        monitoring.grant(server, "hmail-worker@example.org")
+        self.assertEqual(len(server.updates), 1)      # nothing to do the second time
+        with self.assertRaises(StalwartError):
+            monitoring.grant(server, "nobody@example.org")
+
+    def test_enable_sets_a_password_on_the_endpoint(self):
+        from cli import monitoring
+        server = FakeMonitoredServer()
+        monitoring.enable(server, "s3cret")
+        self.assertEqual(server.updates, [("Metrics", "singleton", {"prometheus": {
+            "@type": "Enabled", "authUsername": "prometheus", "authSecret": {"@type": "Value", "secret": "s3cret"}}})])
+        self.assertEqual(server.reloads, 1)
+
+    def test_bundled_stack(self):
+        from cli import monitoring
+        cfg = Config(**self.BASE)
+        generated = monitoring.files(cfg)
+        compose = generated["compose.monitoring.yaml"]
+        for service in ("stalwart", "worker", "caddy"):
+            self.assertIn(f"  {service}:\n    networks: [metrics]\n", compose)
+        for service in ("exporter", "prometheus", "node-exporter", "grafana"):
+            self.assertIn(f"\n  {service}:\n", compose)
+        self.assertNotIn("alertmanager", compose)
+        # The exporter stays off the network where the mail hostname means Caddy.
+        self.assertIn("    depends_on: [stalwart]\n    networks: [metrics]\n", compose)
+        self.assertIn('"127.0.0.1:3000:3000"', compose)
+        self.assertNotIn("s3cret", "".join(generated.values()))
+        self.assertIn("worker=http://worker:9102/metrics,caddy=http://caddy:9180/metrics", compose)
+        self.assertIn('targets: ["exporter:9105"]', generated["monitoring/prometheus.yml"])
+        self.assertNotIn("alertmanagers", generated["monitoring/prometheus.yml"])
+        self.assertIn("HmailDiskSpaceLow", generated["monitoring/alerts.yml"])
+        self.assertIn("monitoring/grafana/dashboards/hmail.json", generated)
+
+    def test_alert_webhook_adds_alertmanager(self):
+        from cli import monitoring
+        cfg = Config(**self.BASE, HMAIL_ALERT_WEBHOOK="https://hooks.example.net/x", HMAIL_GRAFANA_PORT="3100")
+        generated = monitoring.files(cfg)
+        self.assertIn("\n  alertmanager:\n", generated["compose.monitoring.yaml"])
+        self.assertIn("  alertmanager-data:\n", generated["compose.monitoring.yaml"])
+        self.assertIn('"127.0.0.1:3100:3000"', generated["compose.monitoring.yaml"])
+        self.assertIn('targets: ["alertmanager:9093"]', generated["monitoring/prometheus.yml"])
+        self.assertIn('url: "https://hooks.example.net/x"', generated["monitoring/alertmanager.yml"])
+
+    def test_existing_prometheus_on_the_shared_proxy_network(self):
+        from cli import monitoring
+        cfg = Config(**self.BASE, HMAIL_MONITOR_NETWORK="proxy-net", HMAIL_EDGE_NETWORK="proxy-net",
+                     HMAIL_EDGE_CONTAINER="proxy", HMAIL_FRONT_IP="203.0.113.5",
+                     HMAIL_FRONT_ENDPOINT="203.0.113.5:51820", HMAIL_FRONT_NET="10.99.25.0/30")
+        generated = monitoring.files(cfg)
+        compose = generated["compose.monitoring.yaml"]
+        for absent in ("prometheus:", "grafana:", "node-exporter:", "\n  caddy:", "\n  scrape:", "volumes:"):
+            self.assertNotIn(absent, compose)
+        # Already declared by compose.edge.yaml; declaring the network twice would not start.
+        self.assertIn("    networks: [metrics, edge]\n", compose)
+        self.assertIn("worker=http://worker:9102/metrics,front=http://10.99.25.1:8405/metrics", compose)
+        self.assertEqual(set(generated), {"compose.monitoring.yaml", "monitoring/alerts.yml",
+                                          "monitoring/scrape-job.yml", "monitoring/dashboard.json"})
+        self.assertIn('targets: ["hmail-exporter-1:9105"]', generated["monitoring/scrape-job.yml"])
+        self.assertNotIn("HmailDiskSpaceLow", generated["monitoring/alerts.yml"])
+
+    def test_existing_prometheus_on_another_network(self):
+        from cli import monitoring
+        compose = monitoring.compose_text(Config(**self.BASE, HMAIL_MONITOR_NETWORK="monitoring_default"))
+        self.assertIn("    networks: [metrics, scrape]\n", compose)
+        self.assertIn("  scrape:\n    name: monitoring_default\n    external: true\n", compose)
+
+    def test_checks_ask_a_resolver_outside_docker(self):
+        import os
+        from unittest import mock
+        from cli import monitoring
+        with tempfile.TemporaryDirectory() as d:
+            stub, real = Path(d) / "stub", Path(d) / "real"
+            stub.write_text("nameserver 127.0.0.53\noptions edns0\n")
+            real.write_text("nameserver 192.0.2.53\nnameserver ::1\nnameserver 2001:db8::53\n")
+            self.assertEqual(monitoring.host_resolvers((str(stub), str(real))), ["192.0.2.53", "2001:db8::53"])
+            self.assertEqual(monitoring.host_resolvers((str(real), str(stub))), ["192.0.2.53", "2001:db8::53"])
+            self.assertEqual(monitoring.host_resolvers((str(stub), str(Path(d) / "missing"))), [])
+            with mock.patch.dict(os.environ, {"HMAIL_RESOLVERS": "192.0.2.1, 192.0.2.2"}):
+                self.assertEqual(dnsutil.system_resolvers(), ["192.0.2.1", "192.0.2.2"])
+                self.assertEqual(dnsutil.system_resolvers(str(stub)), ["127.0.0.53"])
+        self.assertIn("HMAIL_RESOLVERS: ${HMAIL_RESOLVERS}", monitoring.compose_text(Config(**self.BASE)))
+
+    def test_connection_checks_use_the_address_dns_gives(self):
+        import socket
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+            asked = []
+
+            def resolve(name, rtype):
+                asked.append((name, rtype))
+                return ["127.0.0.1"] if rtype == "A" else []
+            # A name the system could never look up, reached at the address DNS gave.
+            doctor._open("mx.h-mail-test.invalid", port, 5, resolve).close()
+            self.assertEqual(asked, [("mx.h-mail-test.invalid", "A"), ("mx.h-mail-test.invalid", "AAAA")])
+
+    def test_compose_file_list(self):
+        from cli import monitoring
+        self.assertEqual(monitoring.compose_files(Config(), on=True), "compose.yaml:compose.monitoring.yaml")
+        edge = Config(COMPOSE_FILE="compose.edge.yaml")
+        self.assertEqual(monitoring.compose_files(edge, on=True), "compose.edge.yaml:compose.monitoring.yaml")
+        both = Config(COMPOSE_FILE="compose.edge.yaml:compose.monitoring.yaml")
+        self.assertEqual(monitoring.compose_files(both, on=True), "compose.edge.yaml:compose.monitoring.yaml")
+        self.assertEqual(monitoring.compose_files(both, on=False), "compose.edge.yaml")
+        self.assertEqual(monitoring.compose_files(Config(COMPOSE_FILE="compose.yaml:compose.monitoring.yaml"), on=False),
+                         "compose.yaml")
+
+    def test_dashboard_and_rules_use_metrics_that_exist(self):
+        """Every hmail_* name in the rules and dashboard is one the exporter or worker defines."""
+        import json
+        import re
+        from cli import monitoring
+        root = Path(__file__).resolve().parent.parent
+        defined = set(re.findall(r'Metric\(\s*"(hmail_[a-z_]+)"',
+                                 "".join((root / "worker" / f).read_text() for f in ("exporter.py", "__main__.py"))))
+        board = monitoring.dashboard()
+        used = set(re.findall(r"hmail_[a-z_]+", json.dumps(board) + monitoring.alert_rules(host=True)))
+        self.assertTrue(defined)
+        self.assertEqual(used - defined, set())
+        self.assertEqual(len({p["id"] for p in board["panels"]}), len(board["panels"]))
+        for panel in board["panels"]:
+            self.assertLessEqual(panel["gridPos"]["x"] + panel["gridPos"]["w"], 24)
+
+    def test_front_door_haproxy_serves_metrics_on_the_tunnel_address_only(self):
+        from cli import front
+        cfg = front.haproxy_cfg("203.0.113.5", "10.99.25.2", web_proxy=False, metrics="10.99.25.1")
+        self.assertIn("frontend metrics\n    mode http\n    bind 10.99.25.1:8405\n", cfg)
+        self.assertNotIn("203.0.113.5:8405", cfg)
+        self.assertNotIn("frontend metrics", front.haproxy_cfg("203.0.113.5", "10.99.25.2", web_proxy=False))
+        script = front.vps_script(public_ip="203.0.113.5", tunnel_net="10.99.25.0/30", port=51820,
+                                  web_proxy=False, wg_conf="")
+        self.assertIn("bind 10.99.25.1:8405", script)
 
 
 if __name__ == "__main__":

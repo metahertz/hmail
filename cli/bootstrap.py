@@ -17,7 +17,7 @@ from __future__ import annotations
 import secrets
 from pathlib import Path
 
-from . import spam
+from . import monitoring, spam
 from .config import Config, new_secret
 from .runtime import Runtime
 from .stalwart import Stalwart, StalwartError
@@ -69,13 +69,16 @@ def create_worker_account(server: Stalwart, domain_id: str, password: str) -> No
 
     It holds the ``impersonate`` permission, so it can open a JMAP session as
     ``<user>%hmail-worker@<domain>`` without ever knowing a user's password,
-    and may read the account list to know which mailboxes exist. It cannot
-    change accounts or any other setting.
+    and may read the account list to know which mailboxes exist. For
+    monitoring it may also read the domains' DNS records, the outgoing route,
+    the delivery queue and the task list. It cannot change accounts or any
+    other setting.
     """
     create_user(server, WORKER_NAME, password, domain_id=domain_id,
                 description="h-mail worker service account (snooze, import, AI). Do not delete.",
                 extra={"permissions": {"@type": "Merge", "disabledPermissions": {}, "enabledPermissions": {
-                    "impersonate": True, "sysAccountGet": True, "sysAccountQuery": True}}})
+                    "impersonate": True, "sysAccountGet": True, "sysAccountQuery": True,
+                    **{p: True for p in monitoring.READ_PERMISSIONS}}}})
 
 
 def enable_acme(server: Stalwart, domain_id: str, email: str, directory: str = LETSENCRYPT) -> None:
