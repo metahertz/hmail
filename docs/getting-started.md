@@ -229,7 +229,7 @@ change, switch on monitoring:
 
 ```sh
 ./hmail monitoring setup                       # h-mail's own Prometheus and Grafana
-./hmail monitoring setup --network dc-edge     # or: a Prometheus you already run, on this Docker network
+./hmail monitoring setup --network edge        # or: a Prometheus you already run, on this Docker network
 ```
 
 Either way the `doctor` checks are re-run every five minutes and become
