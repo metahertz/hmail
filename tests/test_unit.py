@@ -681,6 +681,45 @@ class MonitoringTests(unittest.TestCase):
             doctor._open("mx.h-mail-test.invalid", port, 5, resolve).close()
             self.assertEqual(asked, [("mx.h-mail-test.invalid", "A"), ("mx.h-mail-test.invalid", "AAAA")])
 
+    def test_direct_calls_to_the_mail_server_carry_x_forwarded_for(self):
+        # Without the header the mail server logs a warning for every request.
+        import http.server
+        import threading
+        from cli import stalwart
+        from worker import exporter
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("X-Forwarded-For")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            port = httpd.server_address[1]
+            url = f"http://127.0.0.1:{port}"
+            # Over loopback there is no header: the mail server refuses a loopback address in it.
+            stalwart._own_addresses.pop(("127.0.0.1", port), None)
+            stalwart.Stalwart(url, "user", "password").session()
+            # As from another container, whose own address towards the server is not loopback.
+            stalwart._own_addresses[("127.0.0.1", port)] = "172.18.0.5"
+            try:
+                stalwart.Stalwart(url, "user", "password").session()
+                exporter.fetch(url + "/metrics/prometheus", ("prometheus", "s3cret"))
+            finally:
+                del stalwart._own_addresses[("127.0.0.1", port)]
+            httpd.shutdown()
+        self.assertEqual(seen, [("/jmap/session", None), ("/jmap/session", "172.18.0.5"),
+                                ("/metrics/prometheus", "172.18.0.5")])
+        # A name that does not resolve (the server is not up yet) gives no header and is not remembered.
+        self.assertEqual(stalwart.forwarded_for("http://stalwart.h-mail-test.invalid:8080"), {})
+        self.assertNotIn(("stalwart.h-mail-test.invalid", 8080), stalwart._own_addresses)
+
     def test_compose_file_list(self):
         from cli import monitoring
         self.assertEqual(monitoring.compose_files(Config(), on=True), "compose.yaml:compose.monitoring.yaml")

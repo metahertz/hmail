@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from cli import accounts, doctor, front, relay
 from cli.config import Config
-from cli.stalwart import Stalwart, StalwartError
+from cli.stalwart import Stalwart, StalwartError, forwarded_for
 
 from .metrics import Metric, render, serve
 
@@ -59,7 +59,8 @@ def log(message: str) -> None:
 
 
 def fetch(url: str, auth: tuple[str, str] | None = None, timeout: float = FETCH_TIMEOUT) -> str:
-    req = urllib.request.Request(url)
+    # The mail server expects the header; the other sources ignore it.
+    req = urllib.request.Request(url, headers=forwarded_for(url))
     if auth:
         req.add_header("Authorization", "Basic " + base64.b64encode(":".join(auth).encode()).decode())
     with urllib.request.urlopen(req, timeout=timeout) as resp:

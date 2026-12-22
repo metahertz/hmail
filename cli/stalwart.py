@@ -8,10 +8,13 @@ Stalwart WebUI and stalwart-cli use.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
+import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CORE = "urn:ietf:params:jmap:core"
@@ -22,6 +25,41 @@ SUBMISSION = "urn:ietf:params:jmap:submission"
 
 class StalwartError(RuntimeError):
     pass
+
+
+_own_addresses: dict[tuple[str, int], str] = {}
+
+
+def forwarded_for(url: str) -> dict[str, str]:
+    """An ``X-Forwarded-For`` header giving this machine's own address towards `url`.
+
+    The mail server's HTTP listener sits behind one proxy and takes each
+    client's address from that header. h-mail's own programs (this CLI, the
+    worker, the exporter) call the listener directly, and every request
+    without the header is logged as a warning. Sending the address the mail
+    server sees the connection come from anyway keeps its log quiet and
+    changes nothing else.
+
+    Empty if that address cannot be found, and for a loopback address: the
+    mail server answers 400 to a loopback address in the header, and does not
+    warn about connections that really come from one.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if not parts.hostname:
+        return {}
+    key = (parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+    if key not in _own_addresses:
+        try:
+            family, _, _, _, peer = socket.getaddrinfo(*key, type=socket.SOCK_DGRAM)[0]
+            # Connecting a UDP socket sends nothing; it only picks the route,
+            # and with it the address this machine would use.
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect(peer)
+                _own_addresses[key] = s.getsockname()[0]
+        except OSError:
+            return {}       # not remembered: the name may resolve once the server is up
+    address = _own_addresses[key].split("%")[0]     # without an IPv6 zone
+    return {} if ipaddress.ip_address(address).is_loopback else {"X-Forwarded-For": address}
 
 
 class Stalwart:
@@ -40,7 +78,8 @@ class Stalwart:
     # -- transport ---------------------------------------------------------
 
     def _request(self, path: str, body: bytes | None = None, headers: dict | None = None):
-        req = urllib.request.Request(self.url + path, data=body, headers={**self._headers, **(headers or {})})
+        req = urllib.request.Request(self.url + path, data=body,
+                                     headers={**self._headers, **forwarded_for(self.url), **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as resp:
                 return resp.read()
