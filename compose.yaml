@@ -37,6 +37,12 @@ services:
       PORT: "3000"
       APP_NAME: h-mail
       JMAP_SERVER_URL: https://${HMAIL_MAIL_HOST}
+      # The webmail's own server also talks to the mail server: it checks every
+      # sign-in before keeping it, so without this path a sign-in is forgotten
+      # at the next reload. It goes straight to Stalwart, because the public URL
+      # is not always reachable from in here (behind a front door the name
+      # resolves to the Stalwart container, which has no port 443).
+      JMAP_INTERNAL_SERVER_URL: http://stalwart:8080
       STALWART_FEATURES: "true"
       SESSION_SECRET: ${HMAIL_SESSION_SECRET}
       SETTINGS_SYNC_ENABLED: "true"

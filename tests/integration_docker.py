@@ -44,13 +44,13 @@ def run(*cmd: str, timeout: int = 600) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(cmd, 127, stdout=f"{type(e).__name__}: {e}\n")
 
 
-def fetch(scheme: str, host: str, path: str, headers: dict | None = None):
-    """GET from the local Caddy as if `host` resolved to this machine."""
-    raw = socket.create_connection(("127.0.0.1", 443 if scheme == "https" else 80), timeout=15)
-    conn = http.client.HTTPConnection(host, timeout=15)
+def fetch(scheme: str, host: str, path: str, headers: dict | None = None, body: bytes | None = None):
+    """GET (or POST `body`) from the local Caddy as if `host` resolved to this machine."""
+    raw = socket.create_connection(("127.0.0.1", 443 if scheme == "https" else 80), timeout=30)
+    conn = http.client.HTTPConnection(host, timeout=30)
     conn.sock = INSECURE.wrap_socket(raw, server_hostname=host) if scheme == "https" else raw
     try:
-        conn.request("GET", path, headers=headers or {})
+        conn.request("POST" if body is not None else "GET", path, body=body, headers=headers or {})
         resp = conn.getresponse()
         return resp.status, resp.headers, resp.read()
     finally:
@@ -83,6 +83,18 @@ def edge_checks(check, password: str) -> None:
     # The browser follows these URLs, so they must be the public HTTPS ones.
     api = session.get("apiUrl", "")
     check("JMAP session advertises the public HTTPS URL", api.startswith(f"https://{MAIL_HOST}/"), f"apiUrl={api!r}")
+
+    # The webmail's own server checks a sign-in with the mail server before it
+    # keeps it. If it cannot reach the mail server the sign-in still works in
+    # the browser, and is gone at the next reload.
+    sign_in = json.dumps({"serverUrl": f"https://{MAIL_HOST}", "username": f"alice@{DOMAIN}", "password": password,
+                          "slot": 0, "remember": True}).encode()
+    status, headers, body = fetch("https", WEB_HOST, "/api/auth/session", body=sign_in,
+                                  headers={"Content-Type": "application/json", "Origin": f"https://{WEB_HOST}"})
+    cookies = headers.get_all("Set-Cookie") or [] if status == 200 else []
+    month = [c for c in cookies if "max-age=2592000" in c.lower()]
+    check("the webmail keeps a sign-in for 30 days", status == 200 and bool(month),
+          f"HTTP {status}: {body[:300]!r}; cookies: {[c.split('=')[0] + ' ' + c.split(';', 1)[-1] for c in cookies]}")
 
     status, headers, _ = fetch("http", MAIL_HOST, "/")
     location = headers.get("Location", "")

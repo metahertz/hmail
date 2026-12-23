@@ -76,8 +76,8 @@ def compose_text(cfg: Config) -> str:
         ])
         how = (f"serves h-mail's names as plain HTTP, to the front door ({front_door}) only;\n"
                "# the front door's own Caddy holds the certificates. It is")
-        links = ("    # The webmail server verifies sessions against the public JMAP URL, which\n"
-                 "    # it reaches like any visitor: through the front door.\n")
+        links = ("    # The webmail server reaches the mail server directly (JMAP_INTERNAL_SERVER_URL\n"
+                 "    # in compose.yaml); the public JMAP URL is the front door's.\n")
         return _document(network, proxy, how, stalwart, webmail, links)
     stalwart = _labels([
         # JMAP, CalDAV/CardDAV, admin UI, and each domain's autoconfig and MTA-STS names.

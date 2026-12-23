@@ -417,6 +417,17 @@ class FrontDoorTests(unittest.TestCase):
         cfg.pop("HMAIL_FRONT_WEB")
         self.assertIn("external_links", edge.compose_text(cfg))
 
+    def test_webmail_server_reaches_the_mail_server_directly(self):
+        # In no layout may the webmail's own server depend on the public JMAP URL:
+        # where it cannot connect to it, no sign-in outlives a reload.
+        from cli import edge
+        compose = (Path(__file__).resolve().parent.parent / "compose.yaml").read_text()
+        webmail = compose.split("\n  webmail:\n")[1].split("\n  worker:\n")[0]
+        self.assertIn("JMAP_INTERNAL_SERVER_URL: http://stalwart:8080\n", webmail)
+        # Every layout's webmail service extends that one.
+        self.assertIn("webmail:\n    extends:\n      file: compose.yaml\n      service: webmail",
+                      edge.compose_text(Config(HMAIL_EDGE_NETWORK="edge", HMAIL_EDGE_CONTAINER="proxy")))
+
     def test_mx_priority_is_not_compared(self):
         record = doctor.Record("example.org", "MX", "10 mx.example.org.")
         ok = doctor.check_dns([record], "example.org", lambda n, t: ["1 MX.example.org."])
