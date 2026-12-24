@@ -190,6 +190,12 @@ This restarts the stack, creates new keys and writes two files into `front/`:
    `wireguard-tools` package installed:
    `install -m 600 front/hmailfront.conf /etc/wireguard/ && systemctl enable --now wg-quick@hmailfront`
 
+   On a server that uses systemd-networkd, also install the drop-in that
+   `hmail front` prints. Without it, the next restart of systemd-networkd (a
+   package upgrade does one) removes the rule that sends port 25 into the
+   tunnel, and mail leaves from the server's own address until the tunnel is
+   restarted. `hmail doctor` and the monitoring alert on that.
+
 Then point the mail and webmail hostnames at the VPS address and set its
 reverse DNS to the mail hostname (`hmail dns` says exactly what), and run
 `hmail doctor`. `hmail front` shows the setup and these steps again;

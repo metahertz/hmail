@@ -224,7 +224,8 @@ def check_outbound_25(probe_domain: str = "gmail.com", resolve=dnsutil.resolve, 
     if seen and seen.group(1) != expect_ip:
         return Check(FAIL, title, f"mail leaves from {seen.group(1)}, not through the front door ({expect_ip}): "
                                   "the port-25 routing rule on this server is missing. "
-                                  "`systemctl restart wg-quick@hmailfront` puts it back")
+                                  "`systemctl restart wg-quick@hmailfront` puts it back; "
+                                  "`hmail front` shows how to stop systemd-networkd removing it")
     if seen:
         return Check(OK, f"{title} open (reached {host} from the front door's address)")
     return Check(OK, f"{title} open (reached {host})")

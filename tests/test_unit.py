@@ -509,6 +509,16 @@ class FrontDoorTests(unittest.TestCase):
             self.assertTrue(vps.startswith("#!/usr/bin/env bash"))
             self.assertIn("PUBLIC_IP=203.0.113.5", vps)
 
+    def test_networkd_is_told_to_keep_the_port_25_rule(self):
+        import subprocess
+        from cli import front
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "networkd.conf.d" / "hmail-front.conf"
+            command = front.networkd_command().replace(front.NETWORKD_DROPIN.rsplit("/", 1)[0], str(target.parent))
+            subprocess.run(["sh", "-c", command], check=True)
+            self.assertEqual(target.read_text(), front.NETWORKD_CONF)
+        self.assertIn("[Network]\nManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n", front.NETWORKD_CONF)
+
     def test_doctor_notices_mail_leaving_beside_the_front_door(self):
         # The routing rule that sends port 25 into the tunnel can go missing on a
         # running server; mail then leaves from the machine's own address.

@@ -298,6 +298,9 @@ def _front_steps(cfg: Config, state: dict) -> str:
             f"     It contains the VPS's private key; delete it there afterwards.\n"
             f"  2. On this server, as root (needs the wireguard-tools package):\n"
             f"       install -m 600 {conf} /etc/wireguard/ && systemctl enable --now {unit}\n"
+            f"     If this server uses systemd-networkd (`systemctl is-active systemd-networkd`), also as root,\n"
+            f"     so that a restart of it does not remove the rule that sends port 25 into the tunnel:\n"
+            f"       {front.networkd_command()}\n"
             f"  3. `hmail dns` for the records to change, then `hmail doctor`.")
 
 
@@ -394,6 +397,7 @@ def cmd_front_off(args) -> int:
     print(front.describe(None))
     print(f"\nNow stop the tunnel on this server (as root):\n"
           f"  systemctl disable --now wg-quick@{front.INTERFACE} && rm /etc/wireguard/{front.HOME_CONF}\n"
+          f"  rm -f {front.NETWORKD_DROPIN}\n"
           f"and on the VPS run `bash {front.VPS_SCRIPT} --remove`. Then point DNS back at this server.")
     return 0
 

@@ -131,6 +131,11 @@ The command restarts the stack and writes two files into `front/`. Then:
    systemctl enable --now wg-quick@hmailfront
    ```
 
+   If the server uses systemd-networkd (`systemctl is-active systemd-networkd`),
+   also run the `printf` command that `./hmail front` prints. It stops
+   systemd-networkd deleting the rule that sends port 25 into the tunnel when
+   it restarts; without it, mail would then leave from the server's own address.
+
 3. Check the tunnel: `ping 10.99.25.1` from the mail server, and
    `./hmail front` to see the setup again.
 

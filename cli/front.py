@@ -40,6 +40,14 @@ METRICS_PORT = 8405             # HAProxy's metrics, on the VPS's tunnel address
 WEB_PORTS = (80, 443)
 DIR = ROOT / "front"
 HOME_CONF, VPS_SCRIPT = f"{INTERFACE}.conf", "hmail-front-setup.sh"
+# systemd-networkd deletes routing rules and routes it did not create whenever
+# it starts (a package upgrade restarts it), and with them the rule that sends
+# port 25 into the tunnel: mail then leaves from this machine's own address.
+# This drop-in tells it to leave them alone.
+NETWORKD_DROPIN = "/etc/systemd/networkd.conf.d/hmail-front.conf"
+NETWORKD_CONF = ("# h-mail front door: keep the port-25 routing rule and routes that "
+                 f"wg-quick@{INTERFACE} adds.\n"
+                 "[Network]\nManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n")
 EXEMPT_REASON = "h-mail front door"
 WEB_TUNNEL, WEB_CADDY = "tunnel", "caddy"    # how ports 80/443 on the VPS are handled
 # Destinations that must never be pulled into the tunnel by the port-25 rule.
@@ -489,6 +497,12 @@ def write_files(cfg: Config, *, public_ip: str, endpoint: str, port: int, tunnel
         path.chmod(0o600)
         path.write_text(text)
     return directory / HOME_CONF, directory / VPS_SCRIPT
+
+
+def networkd_command() -> str:
+    """Shell command, for root, that installs NETWORKD_CONF. It takes effect when networkd next starts."""
+    lines = NETWORKD_CONF.replace("\n", "\\n")
+    return f"mkdir -p {NETWORKD_DROPIN.rsplit('/', 1)[0]} && printf '{lines}' > {NETWORKD_DROPIN}"
 
 
 def describe(state: dict | None) -> str:
