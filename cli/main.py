@@ -89,8 +89,14 @@ def cmd_init(args) -> int:
 
 def cmd_up(args) -> int:
     cfg = _initialised()
-    get_runtime(cfg).up()
-    bootstrap.admin_client(cfg).wait_ready(120)
+    runtime = get_runtime(cfg)
+    runtime.up()
+    server = bootstrap.admin_client(cfg)
+    server.wait_ready(120)
+    # An install from before h-mail chose the resolver, or a changed HMAIL_DNS_RESOLVER.
+    changed = bootstrap.ensure_resolver(cfg, runtime, server)
+    if changed:
+        print(f"The mail server now uses the {changed} DNS resolver (HMAIL_DNS_RESOLVER in .env chooses another).")
     print("h-mail is up.")
     return 0
 

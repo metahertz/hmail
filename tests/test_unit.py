@@ -428,6 +428,44 @@ class FrontDoorTests(unittest.TestCase):
         self.assertIn("webmail:\n    extends:\n      file: compose.yaml\n      service: webmail",
                       edge.compose_text(Config(HMAIL_EDGE_NETWORK="edge", HMAIL_EDGE_CONTAINER="proxy")))
 
+    def test_mail_server_is_given_a_validating_resolver(self):
+        # DANE stays on, so a resolver that only half does DNSSEC would stop all outgoing mail.
+        from cli import bootstrap
+        from cli.stalwart import StalwartError
+
+        class Server:
+            def __init__(self):
+                self.resolver = {"@type": "System", "attempts": 2, "id": "singleton"}
+                self.ready = 0
+
+            def get_singleton(self, obj):
+                return dict(self.resolver)
+
+            def update(self, obj, obj_id, patch):
+                self.resolver = {**self.resolver, **patch}
+
+            def wait_ready(self, seconds):
+                self.ready += 1
+
+        class Runtime:
+            starts = 0
+
+            def start_stalwart(self):
+                self.starts += 1
+
+        server, runtime = Server(), Runtime()
+        self.assertEqual(bootstrap.ensure_resolver(Config(), runtime, server), "cloudflare")
+        self.assertEqual((server.resolver["@type"], server.resolver["useTls"]), ("Cloudflare", True))
+        # The mail server tests its resolver only at start, so it is restarted: once.
+        self.assertEqual((runtime.starts, server.ready), (1, 1))
+        self.assertIsNone(bootstrap.ensure_resolver(Config(), runtime, server))
+        self.assertEqual(runtime.starts, 1)
+        self.assertEqual(bootstrap.set_resolver(server, Config(HMAIL_DNS_RESOLVER="Quad9")), "quad9")
+        self.assertEqual(bootstrap.set_resolver(server, Config(HMAIL_DNS_RESOLVER="system")), "system")
+        self.assertEqual(bootstrap.resolver_choice(Config(HMAIL_RUNTIME="native")), "system")
+        with self.assertRaises(StalwartError):
+            bootstrap.resolver_choice(Config(HMAIL_DNS_RESOLVER="my-router"))
+
     def test_mx_priority_is_not_compared(self):
         record = doctor.Record("example.org", "MX", "10 mx.example.org.")
         ok = doctor.check_dns([record], "example.org", lambda n, t: ["1 MX.example.org."])

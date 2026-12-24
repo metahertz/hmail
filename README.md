@@ -124,6 +124,21 @@ Blocklists such as Spamhaus refuse queries that reach them through large public
 DNS resolvers. If the server's resolver is one of those, these lists silently
 contribute nothing; run a local resolver on the host for full effect.
 
+## The mail server's DNS resolver
+
+The mail server asks Cloudflare's public resolver (1.1.1.1, over TLS) rather
+than the one the host gives its containers. Outgoing mail uses DANE, so every
+lookup for it is validated with DNSSEC, and that needs a resolver that returns
+the signatures with every answer. Docker's resolver and most routers' do not:
+with one of those, every delivery fails with "DNSSEC validation failed" and no
+mail leaves.
+
+`HMAIL_DNS_RESOLVER` in `.env` chooses another: `quad9`, `google`, or `system`
+for the host's own, which is the right choice with a validating resolver such
+as Unbound on the host (and gives the blocklists above their full effect). It
+takes effect at the next `hmail up`, which restarts the mail server once more
+to switch.
+
 ## Sending through a relay
 
 Delivering mail directly needs a static IP address whose reverse DNS is the

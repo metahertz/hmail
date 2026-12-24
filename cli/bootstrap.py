@@ -131,6 +131,7 @@ def init(cfg: Config, runtime: Runtime, *, first_user: str | None, first_passwor
     setup.wait_ready(120)
     setup.apply(settings_plan(runtime))
     runtime.adapt_defaults(setup)
+    set_resolver(setup, cfg)
     if spam_reject is not None:
         spam.configure(setup, reject=spam_reject, reload=False)
     domain_id = setup.get("Domain")[0]["id"]
@@ -155,7 +156,63 @@ def init(cfg: Config, runtime: Runtime, *, first_user: str | None, first_passwor
     # default, undoing a value written in recovery mode.
     live.update("Asn", "singleton", {"@type": "Disabled"})
     live.reload_settings()
+    ensure_resolver(cfg, runtime, live)     # in case this start put it back, as it does the setting above
     return result
+
+
+# HMAIL_DNS_RESOLVER -> Stalwart's DnsResolver object. The public ones validate
+# DNSSEC and are asked over TLS where Stalwart offers it (Google: UDP and TCP).
+RESOLVERS = {
+    "cloudflare": {"@type": "Cloudflare", "useTls": True},
+    "quad9": {"@type": "Quad9", "useTls": True},
+    "google": {"@type": "Google"},
+    "system": {"@type": "System"},
+}
+
+
+def resolver_choice(cfg: Config) -> str:
+    """The resolver this deployment's mail server should use (a key of RESOLVERS).
+
+    Outgoing mail uses DANE, so Stalwart validates DNSSEC on its lookups
+    whenever a probe at its start (one signed answer for the root zone) says the
+    resolver can. The resolver a container is given (Docker's, in front of the
+    host's, often in front of a router's) may pass that probe on one start and
+    not the next, and then leave signatures out of other answers: every MX
+    lookup fails with "DNSSEC validation failed" and no mail leaves. A public
+    validating resolver answers the same way every time, so it is the default.
+    ``HMAIL_DNS_RESOLVER=system`` is for a host whose own resolver validates.
+
+    The development runtime keeps the system's, to work without internet access.
+    """
+    choice = (cfg.get("HMAIL_DNS_RESOLVER") or "").strip().lower()
+    if not choice:
+        return "system" if cfg["HMAIL_RUNTIME"] == "native" else "cloudflare"
+    if choice not in RESOLVERS:
+        raise StalwartError(f"HMAIL_DNS_RESOLVER={choice!r} is not one of: {', '.join(RESOLVERS)}")
+    return choice
+
+
+def set_resolver(server: Stalwart, cfg: Config) -> str | None:
+    """Write the chosen resolver if the server has another; returns its name if it was changed.
+
+    Stalwart reads this setting, and tests the resolver, only when it starts.
+    """
+    choice = resolver_choice(cfg)
+    wanted = RESOLVERS[choice]
+    current = server.get_singleton("DnsResolver")
+    if all(current.get(k) == v for k, v in wanted.items()):
+        return None
+    server.update("DnsResolver", "singleton", wanted)
+    return choice
+
+
+def ensure_resolver(cfg: Config, runtime: Runtime, server: Stalwart) -> str | None:
+    """`set_resolver` on a running server, restarting the mail server if that changed anything."""
+    changed = set_resolver(server, cfg)
+    if changed:
+        runtime.start_stalwart()
+        server.wait_ready(120)
+    return changed
 
 
 def admin_client(cfg: Config) -> Stalwart:
