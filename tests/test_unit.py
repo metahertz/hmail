@@ -509,6 +509,33 @@ class FrontDoorTests(unittest.TestCase):
             self.assertTrue(vps.startswith("#!/usr/bin/env bash"))
             self.assertIn("PUBLIC_IP=203.0.113.5", vps)
 
+    def test_doctor_notices_mail_leaving_beside_the_front_door(self):
+        # The routing rule that sends port 25 into the tunnel can go missing on a
+        # running server; mail then leaves from the machine's own address.
+        import socket
+        import threading
+        from unittest import mock
+
+        def greeter(listener, seen_ip):
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(b"220 mx.example.net ESMTP\r\n")
+                if conn.recv(200).startswith(b"EHLO mx.example.org"):
+                    conn.sendall(f"250-mx.example.net at your service, [{seen_ip}]\r\n250 SMTPUTF8\r\n".encode())
+                    conn.recv(200)
+
+        connect = socket.create_connection
+        for seen_ip, status, words in (("203.0.113.5", doctor.OK, "from the front door's address"),
+                                       ("198.51.100.7", doctor.FAIL, "leaves from 198.51.100.7, not through the front door")):
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                threading.Thread(target=greeter, args=(listener, seen_ip), daemon=True).start()
+                port = listener.getsockname()[1]
+                with mock.patch("socket.create_connection", lambda addr, timeout=None: connect(("127.0.0.1", port), timeout)):
+                    check = doctor.check_outbound_25("example.net", resolve=lambda name, rtype: ["10 mx.example.net."],
+                                                     expect_ip="203.0.113.5", helo="mx.example.org")
+            self.assertEqual(check.status, status, check)
+            self.assertIn(words, check.title + " " + (check.detail or ""))
+
     def test_doctor_wants_the_mail_host_on_the_front_door(self):
         door = {"public_ip": "203.0.113.5"}
         self.assertEqual(doctor.check_front("mx.example.org", ["203.0.113.5"], door).status, doctor.OK)

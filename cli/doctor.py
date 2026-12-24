@@ -188,8 +188,15 @@ def check_blocklist(ips: list[str], zone: str = "zen.spamhaus.org", resolve=dnsu
     return checks
 
 
-def check_outbound_25(probe_domain: str = "gmail.com", resolve=dnsutil.resolve, timeout: float = 10) -> Check:
-    """Many hosting providers block outbound port 25 by default."""
+def check_outbound_25(probe_domain: str = "gmail.com", resolve=dnsutil.resolve, timeout: float = 10,
+                      expect_ip: str | None = None, helo: str = "localhost") -> Check:
+    """Many hosting providers block outbound port 25 by default.
+
+    `expect_ip` is a front door's public address. Mail must then leave from it,
+    which depends on a routing rule on this machine that can go missing (a
+    restarted systemd-networkd removes it); mail then leaves from this
+    machine's own address, the one a front door exists to avoid. Some servers,
+    Google's among them, say in their greeting which address they see."""
     title = "outbound port 25"
     try:
         mx = sorted(resolve(probe_domain, "MX"), key=lambda v: int(v.split()[0]))
@@ -200,12 +207,27 @@ def check_outbound_25(probe_domain: str = "gmail.com", resolve=dnsutil.resolve, 
     host = mx[0].split()[1].rstrip(".")
     try:
         with socket.create_connection((host, 25), timeout=timeout) as s:
+            s.settimeout(timeout)
             banner = s.recv(200).decode("ascii", "replace").strip()
+            seen = None
+            if expect_ip and banner.startswith("220"):
+                try:
+                    s.sendall(f"EHLO {helo}\r\n".encode())
+                    seen = re.search(r"\[(\d{1,3}(?:\.\d{1,3}){3})\]", s.recv(500).decode("ascii", "replace"))
+                    s.sendall(b"QUIT\r\n")
+                except OSError:
+                    pass
     except OSError as e:
         return Check(FAIL, title, f"cannot connect to {host}:25 ({e}); ask your provider to unblock port 25")
-    if banner.startswith("220"):
-        return Check(OK, f"{title} open (reached {host})")
-    return Check(WARN, title, f"{host} answered {banner[:80]!r}")
+    if not banner.startswith("220"):
+        return Check(WARN, title, f"{host} answered {banner[:80]!r}")
+    if seen and seen.group(1) != expect_ip:
+        return Check(FAIL, title, f"mail leaves from {seen.group(1)}, not through the front door ({expect_ip}): "
+                                  "the port-25 routing rule on this server is missing. "
+                                  "`systemctl restart wg-quick@hmailfront` puts it back")
+    if seen:
+        return Check(OK, f"{title} open (reached {host} from the front door's address)")
+    return Check(OK, f"{title} open (reached {host})")
 
 
 def check_relay(via: dict, timeout: float = 10) -> Check:
@@ -350,7 +372,8 @@ def run(cfg: Config, server: Stalwart, *, domains: list[str] | None = None,
     if via:
         checks.append(_tag(check_relay(via), "relay", "send"))
     else:
-        checks.append(_tag(check_outbound_25(probe_domain), "outbound port 25", "send"))
+        checks.append(_tag(check_outbound_25(probe_domain, expect_ip=(door or {}).get("public_ip"), helo=mail_host),
+                           "outbound port 25", "send"))
         checks += check_blocklist(ips)
     if ips:
         checks += [check_smtp_inbound(mail_host), check_tls(mail_host, 465), check_tls(mail_host, 993),
